@@ -11,6 +11,8 @@
  */
 import { svgDomToIr } from '@bridge/svg-ir.ts';
 import { createTextAPI } from '@bridge/text.ts';
+import { resolveVectorFont } from '@bridge/font-registry.ts';
+import { parseFontFaceCss, parseFontFamilies, normaliseWeight } from '@lolly-tools/node-shell/font-faces';
 import { emitEps } from '@engine/eps.ts';
 import { emitDxf } from '@engine/dxf.ts';
 import { emitEmf } from '@engine/emf.ts';
@@ -18,12 +20,16 @@ import type { VectorIr, VectorEmitOpts } from '@engine/emf.ts';
 import type { HostV1 } from '@engine/bridge/host-v1.ts';
 import { parseDimension, toCssLength } from '@engine/units.ts';
 import { rgbToCmyk } from '@engine/color.ts';
+import { sfntKind, woffToSfnt } from '@engine/font-convert.ts';
 import type { PaletteSwatch } from '@engine/print-marks.ts';
 import { emitPrintPdf, type PrintPdfOpts } from './pdf-emit.ts';
 import { emitCmykTiff } from './tiff-emit.ts';
 import { rasterizeSvg, type RasterFormat, type HdrOpts } from './raster.ts';
 import { applyProtection, extractSvgPalette, type ProtectOpts } from './protect.ts';
 import { Separator, type ColorMode, type Cmyk4, type InkLock } from './cmyk.ts';
+import { attachSvgClips, prepareSvgMasks, restoreSvgStrokeWidths } from './svg-clips.ts';
+import { parseSvgPath } from '@engine/svg-path.ts';
+import { PDFDocument } from 'pdf-lib';
 
 export type OutputFormat =
   | 'pdf'
@@ -50,6 +56,7 @@ export interface ConvertOpts {
   format: OutputFormat;
   /** @font-face CSS from penpot.generateFontFaces (SVG/raster passthrough). */
   fontCss?: string;
+  localFont?: { family: string; fullName: string; url: string; weightMin: number; weightMax: number; style: string };
   /** Physical output size (VectorEmitOpts semantics: value in `unit`). */
   width?: number;
   height?: number;
@@ -100,6 +107,14 @@ export interface ConvertResult {
 }
 
 const textApi = createTextAPI();
+const shapeText = textApi.toPath.bind(textApi);
+textApi.toPath = async (options) => {
+  const result = await shapeText(options);
+  if (result.notdef) {
+    throw new Error('The selected font does not contain all required glyphs. Check the font and its character coverage.');
+  }
+  return result;
+};
 
 /** Warnings raised by the shared bridge code during the current conversion.
  *
@@ -130,6 +145,47 @@ export function installFontCss(css: string): void {
     document.head.appendChild(fontStyleEl);
   }
   if (fontStyleEl.textContent !== css) fontStyleEl.textContent = css;
+}
+
+const decodedWoff = new Map<string, string>();
+
+/** Penpot can serve uploaded fonts as WOFF1, which the shared registry cannot read. */
+export async function prepareVectorFontCss(css: string, localFont?: { family: string; url: string }): Promise<string> {
+  if (localFont) {
+    const kind = sfntKind(new Uint8Array(await (await fetch(localFont.url)).arrayBuffer()));
+    if (kind !== 'ttf' && kind !== 'otf') throw new Error('The selected local file is not a TTF or OTF font.');
+    let replaced = 0;
+    css = css.replace(/@font-face\s*\{[^}]*\}/gi, (rule) => {
+      const family = /font-family\s*:\s*([^;}]*)/i.exec(rule)?.[1]?.trim().replace(/^["']|["']$/g, '');
+      if (family?.toLowerCase() !== localFont.family.toLowerCase()) return rule;
+      if (!/\bsrc\s*:/i.test(rule)) return rule;
+      replaced++;
+      return rule.replace(/\bsrc\s*:[^;}]*/i, `src: url("${localFont.url}")`);
+    });
+    if (replaced > 1) {
+      throw new Error(`The local font must match at most one font face in Penpot; found ${replaced} for ${localFont.family}.`);
+    }
+  }
+  const pattern = /url\(\s*(["']?)([^)"']+)\1\s*\)\s*format\(\s*["']woff["']\s*\)/gi;
+  const matches = [...css.matchAll(pattern)];
+  for (const match of matches) {
+    const source = match[2]!;
+    if (decodedWoff.has(source)) continue;
+    let response: Response;
+    try {
+      response = await fetch(source);
+    } catch {
+      throw new Error('Could not load a font from Penpot. Select the matching TTF or OTF file and try again.');
+    }
+    if (!response.ok) throw new Error(`Could not load a WOFF font from Penpot (HTTP ${response.status}).`);
+    try {
+      const sfnt = woffToSfnt(new Uint8Array(await response.arrayBuffer()));
+      decodedWoff.set(source, URL.createObjectURL(new Blob([sfnt as BlobPart], { type: 'font/ttf' })));
+    } catch {
+      throw new Error('Could not decode a WOFF font from Penpot. Check that the font file is valid.');
+    }
+  }
+  return css.replace(pattern, (_match, _quote: string, source: string) => `url("${decodedWoff.get(source)}")`);
 }
 
 const inlinedFontCache = new Map<string, string>();
@@ -210,31 +266,109 @@ function mountSvg(svgText: string): { svg: SVGSVGElement; dispose: () => void } 
   return { svg, dispose: () => holder.remove() };
 }
 
-export async function svgToIr(svgText: string, label: string): Promise<{ ir: VectorIr; warnings: string[] }> {
+/** The shared walker skips a path whose `d` fails to parse, which prints a blank board. */
+function assertPaintedPathsParse(svg: SVGSVGElement): void {
+  for (const el of Array.from(svg.querySelectorAll('path'))) {
+    const d = el.getAttribute('d') || '';
+    if (!/[LlHhVvCcSsQqTtAa]/.test(d)) continue;
+    if (!parseSvgPath(d).length) {
+      throw new Error(`An SVG path could not be parsed for vector export (${d.length} characters).`);
+    }
+  }
+}
+
+/** Expand Penpot's rectangular inside strokes, which the shared SVG walker skips. */
+function expandInsideStrokeUses(svg: SVGSVGElement): void {
+  const href = (el: Element): string => el.getAttribute('href') || el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
+  const find = (ref: string): Element | null => ref.startsWith('#') ? svg.querySelector(`#${CSS.escape(ref.slice(1))}`) : null;
+  for (const use of Array.from(svg.querySelectorAll('use'))) {
+    if (use.closest('defs, clipPath, mask, symbol')) continue;
+    const ref = href(use);
+    const rect = find(ref);
+    const clipRef = /^url\(\s*['"]?(#[^'"\s)]+)['"]?\s*\)$/.exec(use.getAttribute('clip-path') || '')?.[1];
+    const clip = clipRef ? find(clipRef) : null;
+    const clipUse = clip?.children.length === 1 ? clip.firstElementChild : null;
+    const allowed = Array.from(use.attributes).every((a) => ['href', 'xlink:href', 'clip-path'].includes(a.name));
+    if (!allowed || rect?.localName !== 'rect' || clip?.localName !== 'clipPath'
+      || !Array.from(clip.attributes).every((a) => a.name === 'id' || (a.name === 'clipPathUnits' && a.value === 'userSpaceOnUse'))
+      || clipUse?.localName !== 'use' || clipUse.attributes.length !== 1 || href(clipUse) !== ref) {
+      throw new Error('This SVG contains a referenced element that cannot be exported without loss.');
+    }
+    const shape = rect as SVGRectElement;
+    const rectAttributes = new Set(['id', 'x', 'y', 'width', 'height', 'rx', 'ry', 'style', 'fill', 'stroke', 'stroke-width', 'stroke-opacity', 'opacity']);
+    const rectStyles = new Set(['fill', 'stroke', 'stroke-width', 'stroke-opacity', 'opacity']);
+    if (!Array.from(shape.attributes).every((a) => rectAttributes.has(a.name))
+      || !Array.from(shape.style).every((name) => rectStyles.has(name))) {
+      throw new Error('This SVG contains an inside stroke that cannot be exported without loss.');
+    }
+    const num = (name: string): number => Number(shape.getAttribute(name) || '0');
+    const x = num('x'), y = num('y'), width = num('width'), height = num('height');
+    const stroke = Number(shape.style.strokeWidth || shape.getAttribute('stroke-width') || '1');
+    const fill = shape.style.fill || shape.getAttribute('fill') || 'black';
+    if (![x, y, width, height, stroke].every(Number.isFinite) || stroke <= 0 || width <= stroke || height <= stroke
+      || num('rx') !== 0 || num('ry') !== 0 || fill !== 'none') {
+      throw new Error('This SVG contains an inside stroke that cannot be exported without loss.');
+    }
+    const half = stroke / 2;
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', `M${x} ${y}H${x + width}V${y + height}H${x}Z M${x + half} ${y + half}H${x + width - half}V${y + height - half}H${x + half}Z`);
+    path.setAttribute('fill-rule', 'evenodd');
+    path.setAttribute('fill', shape.style.stroke || shape.getAttribute('stroke') || 'none');
+    path.setAttribute('stroke', 'none');
+    path.setAttribute('fill-opacity', shape.style.strokeOpacity || shape.getAttribute('stroke-opacity') || '1');
+    path.setAttribute('opacity', shape.style.opacity || shape.getAttribute('opacity') || '1');
+    use.replaceWith(path);
+  }
+}
+
+export async function svgToIr(svgText: string, label: string, localFont?: ConvertOpts['localFont'], fontCss = ''): Promise<{ ir: VectorIr; warnings: string[] }> {
   const warnings: string[] = [];
   collected = [];
   const { svg, dispose } = mountSvg(svgText);
   try {
+    expandInsideStrokeUses(svg);
+    await prepareSvgMasks(svg, fontCss);
+    assertPaintedPathsParse(svg);
+    const face = localFont && parseFontFaceCss(fontCss, document.baseURI).find((f) => f.family.toLowerCase() === localFont.family.toLowerCase());
     const walk = (root: SVGSVGElement) =>
       svgDomToIr(root, {
         host,
         textMode: 'outline',
+        resolveFont: async (style, text) => {
+          const firstFamily = parseFontFamilies(style.fontFamily)[0]?.toLowerCase();
+          if (localFont && [localFont.family, localFont.fullName].some((name) => name && name.toLowerCase() === firstFamily)) {
+            const weight = normaliseWeight(style.fontWeight || '400');
+            const slant = style.fontStyle || 'normal';
+            const numericWeight = Number(weight);
+            if (!face || normaliseWeight(face.weight) !== weight || face.style !== slant
+              || localFont.style !== slant || !Number.isFinite(numericWeight)
+              || numericWeight < localFont.weightMin || numericWeight > localFont.weightMax) {
+              throw new Error(`The local font does not match the requested ${localFont.family} weight ${weight} and style ${slant}.`);
+            }
+            return { url: localFont.url, ...(localFont.weightMin !== localFont.weightMax ? { variations: [`wght=${numericWeight}`] } : {}) };
+          }
+          const font = await resolveVectorFont(style, text);
+          const requestedWeight = Number(normaliseWeight(style.fontWeight || '400'));
+          const weights = font?.face?.weight.split(/\s+/).map(Number) ?? [];
+          const faceMismatch = font?.face && (
+            font.face.family.toLowerCase() !== firstFamily
+            || font.face.style !== (style.fontStyle || 'normal')
+            || !Number.isFinite(requestedWeight)
+            || !weights.every(Number.isFinite)
+            || requestedWeight < weights[0]! || requestedWeight > weights[weights.length - 1]!
+          );
+          if (font?.reportWhy || font?.standIn || faceMismatch) {
+            throw new Error(`The requested font ${style.fontFamily || '(inherited)'} could not be used. Check that the font and its glyphs are available in Penpot.`);
+          }
+          return font;
+        },
         getComputedStyle: (el: Element) => window.getComputedStyle(el),
         label,
       });
-    try {
-      const ir = await walk(svg);
-      return { ir, warnings };
-    } catch (e) {
-      // The IR walk hard-fails when a <text> run can't be outlined (font
-      // missing or CORS-blocked). Don't let that block the whole export:
-      // retry without the text nodes and say so.
-      if (!svg.querySelector('text')) throw e;
-      for (const t of Array.from(svg.querySelectorAll('text'))) t.remove();
-      const ir = await walk(svg);
-      warnings.push('Text could not be converted to outlines (font unavailable) and was left out of this format.');
-      return { ir, warnings };
-    }
+    const ir = await walk(svg);
+    attachSvgClips(svg, ir, (el: Element) => window.getComputedStyle(el));
+    restoreSvgStrokeWidths(svg, ir);
+    return { ir, warnings };
   } finally {
     dispose();
     // In a `finally` so both return paths get them, and safe there because the
@@ -267,6 +401,41 @@ export async function convert(svgText: string, opts: ConvertOpts): Promise<Conve
     result.bytes = await applyProtection(result.bytes, result.ext, { ...opts.protect, title: opts.title }, result.warnings);
   }
   return result;
+}
+
+/** Assemble selected boards in order; an error on any page aborts the export. */
+export async function exportMultipage(
+  pages: AsyncIterable<{ svgText: string; fontCss: string; name: string }>,
+  opts: ConvertOpts,
+): Promise<ConvertResult> {
+  if (opts.format !== 'pdf') throw new Error('Multi-page export requires Print PDF.');
+  if (opts.pdf?.pdfx) throw new Error('Multi-page PDF/X export is not yet supported. Turn off PDF/X-4 to export.');
+  let document: PDFDocument | null = null;
+  const warnings: string[] = [];
+  let count = 0;
+  for await (const page of pages) {
+    try {
+      installFontCss(await prepareVectorFontCss(page.fontCss, opts.localFont));
+      const result = await convert(page.svgText, { ...opts, fontCss: page.fontCss, title: page.name, protect: undefined });
+      if (result.warnings.length) throw new Error(result.warnings.join(' '));
+      const source = await PDFDocument.load(result.bytes, { updateMetadata: false });
+      if (!document) {
+        document = source;
+      } else {
+        const [copy] = await document.copyPages(source, [0]);
+        if (!copy) throw new Error('The exported PDF did not contain a page.');
+        document.addPage(copy);
+      }
+      warnings.push(...result.warnings);
+      count++;
+    } catch (e) {
+      throw new Error(`Could not export page ${count + 1} (${page.name}): ${String((e as Error)?.message ?? e)}`);
+    }
+  }
+  if (!count || !document) throw new Error('Select at least one board for PDF export.');
+  let bytes = await document.save({ useObjectStreams: false });
+  if (opts.protect) bytes = await applyProtection(bytes, 'pdf', { ...opts.protect, title: opts.title }, warnings);
+  return { bytes, mime: 'application/pdf', ext: 'pdf', warnings: [...new Set(warnings)] };
 }
 
 async function render(svgText: string, opts: ConvertOpts, emitOpts: VectorEmitOpts): Promise<ConvertResult> {
@@ -314,7 +483,7 @@ async function render(svgText: string, opts: ConvertOpts, emitOpts: VectorEmitOp
   }
 
   const label = opts.format === 'pdf-screen' ? 'PDF' : opts.format.toUpperCase();
-  const { ir, warnings } = await svgToIr(svgText, label);
+  const { ir, warnings } = await svgToIr(svgText, label, opts.localFont, opts.fontCss);
   const locks = opts.color?.inkLocks ?? [];
 
   switch (opts.format) {
@@ -341,6 +510,9 @@ async function render(svgText: string, opts: ConvertOpts, emitOpts: VectorEmitOp
     case 'pdf': {
       // Frame colours ride into the colour bars as brand swatch pairs.
       const palette = paletteSwatches(extractSvgPalette(svgText), locks);
+      if ((opts.color?.mode ?? 'rgb') === 'cmyk' && !opts.color?.destProfile) {
+        throw new Error('Print PDF CMYK export requires an ICC output profile.');
+      }
       const bytes = await emitPrintPdf(ir, {
         ...(opts.pdf ?? {}),
         palette,

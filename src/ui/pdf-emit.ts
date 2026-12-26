@@ -7,9 +7,8 @@
  * Print geometry (bleed box, crop/registration marks, colour bars) comes from
  * the engine's computePrintGeometry, PDF/X-4 metadata (XMP packet + sRGB
  * OutputIntent with embedded ICC) from the engine's pdfx module. Artwork maps
- * onto the trim box: Penpot boards have no overdraw past their edges, so a
- * requested bleed widens the page and positions the marks, but the artwork
- * itself stops at trim.
+ * onto the trim box by default; when the frame already includes bleed, it maps
+ * to the full page and the trim box is inset instead.
  *
  * PDF/X-4 conformance note: with `pdfx` on we claim GTS_PDFXVersion — honest
  * here because every glyph is already outlined (no fonts to embed) and the
@@ -24,15 +23,46 @@ import {
   type PrintGeometry,
   type PaletteSwatch,
 } from '@engine/print-marks.ts';
-import { buildPdfXXmp, makeDocumentId, pdfxOutputIntentSpec } from '@engine/pdfx.ts';
+import { buildPdfXXmp, makeDocumentId, pdfxOutputIntentSpec, pdfxProfileEligibility } from '@engine/pdfx.ts';
 import { parseDimension, toPoints, CSS_DPI } from '@engine/units.ts';
-import { srgbIccProfile, rgbToCmyk } from '@engine/color.ts';
+import { srgbIccProfile } from '@engine/color.ts';
+import { parseIccProfile, type IccProfile } from '@engine/icc.ts';
+import { iccSeparation, separationLattice, DEVICE_SEPARATION, type CmykSeparation } from '@engine/cmyk-separation.ts';
 import { deflateBytes } from '@bridge/export-image-meta.ts';
 import { Separator, REGISTRATION, BLACK_ONLY, DEFAULT_CONDITION, type Cmyk4, type ColorMode, type InkLock } from './cmyk.ts';
+import { computeInsideBleedGeometry } from './inside-bleed.ts';
+import type { ClipIr, ClippedPrim } from './svg-clips.ts';
+import type { SubPath } from '@engine/svg-path.ts';
+
+const profileCache = new WeakMap<Uint8Array, { profile: IccProfile; separation: CmykSeparation }>();
+const latticeCache = new WeakMap<CmykSeparation, ReturnType<typeof separationLattice>>();
+const compressedProfileCache = new WeakMap<Uint8Array, Promise<Uint8Array>>();
+
+function compressedProfile(bytes: Uint8Array): Promise<Uint8Array> {
+  let pending = compressedProfileCache.get(bytes);
+  if (!pending) {
+    pending = deflateBytes(bytes).catch((error) => { compressedProfileCache.delete(bytes); throw error; });
+    compressedProfileCache.set(bytes, pending);
+  }
+  return pending;
+}
+
+function prepareProfile(bytes: Uint8Array): { profile: IccProfile; separation: CmykSeparation } {
+  const cached = profileCache.get(bytes);
+  if (cached) return cached;
+  const profile = parseIccProfile(bytes);
+  const separation = profile ? iccSeparation(profile) : null;
+  if (!profile || !separation) throw new Error('The selected ICC profile cannot convert colours to CMYK. Choose a valid CMYK output profile.');
+  const prepared = { profile, separation };
+  profileCache.set(bytes, prepared);
+  return prepared;
+}
 
 export interface PrintPdfOpts extends VectorEmitOpts {
   /** Bleed as a dimension string ('3mm') or points; 0/undefined = none. */
   bleed?: string | number;
+  /** The frame includes its bleed; keep its full size and inset the trim. */
+  bleedInside?: boolean;
   marks?: PrintMarksFlags;
   /** Frame colours shown as swatch pairs in the colour bar. */
   palette?: PaletteSwatch[];
@@ -48,9 +78,8 @@ export interface PrintPdfOpts extends VectorEmitOpts {
   /**
    * A destination ICC profile for the CMYK OutputIntent. Without one the intent
    * is registry-name-only, which is NOT strictly PDF/X-4 conformant — so the
-   * conformance claim is dropped rather than faked. Press profiles (FOGRA,
-   * GRACoL) aren't freely redistributable, hence the upload rather than a
-   * bundled asset.
+   * conformance claim is dropped rather than faked. The panel can load the
+   * bundled approximate FOGRA39 example or a printer ICC supplied by the user.
    */
   destProfile?: Uint8Array | null;
   /** Collects honesty notes (dropped X-4 claim, etc.) for the UI. */
@@ -72,6 +101,18 @@ const latin1 = (s: string): Uint8Array => {
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
   return out;
 };
+
+const utf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
+
+/** PDF text string: PDFDocEncoding literal when ASCII, otherwise UTF-16BE hex. */
+function pdfTextString(value: string): string {
+  if (/^[\x20-\x7E]*$/.test(value)) return `(${esc(value)})`;
+  let hex = 'FEFF';
+  for (let i = 0; i < value.length; i++) {
+    hex += value.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+  }
+  return `<${hex}>`;
+}
 
 /** Incremental PDF writer: objects appended in order, xref built at the end. */
 class PdfWriter {
@@ -112,7 +153,7 @@ class PdfWriter {
     return id;
   }
 
-  finish(rootRef: number, infoRef: number, docId: string): Uint8Array {
+  finish(rootRef: number, infoRef: number | null, docId: string): Uint8Array {
     const count = this.offsets.length;
     const xrefAt = this.length;
     let xref = `xref\n0 ${count}\n0000000000 65535 f \n`;
@@ -121,7 +162,7 @@ class PdfWriter {
     }
     const hexId = docId.replace(/^uuid:/, '').replace(/-/g, '');
     xref +=
-      `trailer\n<< /Size ${count} /Root ${rootRef} 0 R /Info ${infoRef} 0 R ` +
+      `trailer\n<< /Size ${count} /Root ${rootRef} 0 R${infoRef ? ` /Info ${infoRef} 0 R` : ''} ` +
       `/ID [<${hexId}> <${hexId}>] >>\nstartxref\n${xrefAt}\n%%EOF\n`;
     this.push(xref);
     const out = new Uint8Array(this.length);
@@ -161,8 +202,8 @@ interface ArtFit {
   oy: number;
 }
 
-function artFit(geo: PrintGeometry, ir: VectorIr): ArtFit {
-  const trim = geo.boxes.trim;
+function artFit(geo: PrintGeometry, ir: VectorIr, bleedInside = false): ArtFit {
+  const trim = bleedInside ? geo.artwork : geo.boxes.trim;
   const s = Math.min(trim.w / ir.width, trim.h / ir.height);
   return {
     s,
@@ -205,17 +246,12 @@ function markColorOp(sep: Separator, ink: Cmyk4, rgb: [number, number, number], 
   return `${n(rgb[0])} ${n(rgb[1])} ${n(rgb[2])} ${op}\n`;
 }
 
-function pathOps(prim: Extract<VectorIr['prims'][number], { type: 'path' }>, fit: ArtFit, flip: (y: number) => number, sep: Separator): string {
+function pathGeometry(subpaths: SubPath[], fit: ArtFit, flip: (y: number) => number): string {
   const { s, ox, oy } = fit;
   const tx = (x: number): number => ox + x * s;
   const ty = (y: number): number => flip(oy + y * s);
   let ops = '';
-  if (prim.fill) ops += colorOp(sep, prim.fill.r, prim.fill.g, prim.fill.b, false);
-  if (prim.stroke) {
-    ops += colorOp(sep, prim.stroke.r, prim.stroke.g, prim.stroke.b, true);
-    ops += `${n(Math.max(prim.stroke.width * s, 0.1))} w\n`;
-  }
-  for (const sub of prim.subpaths) {
+  for (const sub of subpaths) {
     for (const seg of sub.segments) {
       if (seg.op === 'M') ops += `${n(tx(seg.x))} ${n(ty(seg.y))} m\n`;
       else if (seg.op === 'L') ops += `${n(tx(seg.x))} ${n(ty(seg.y))} l\n`;
@@ -223,6 +259,31 @@ function pathOps(prim: Extract<VectorIr['prims'][number], { type: 'path' }>, fit
     }
     if (sub.closed) ops += 'h\n';
   }
+  return ops;
+}
+
+function clipOpen(clips: ClipIr[] | undefined, fit: ArtFit, flip: (y: number) => number): string {
+  if (!clips?.length) return '';
+  let ops = '';
+  for (const clip of clips) {
+    ops += `q\n${pathGeometry(clip.subpaths, fit, flip)}${clip.fillRule === 'evenodd' ? 'W* n\n' : 'W n\n'}`;
+  }
+  return ops;
+}
+
+function clipClose(clips: ClipIr[] | undefined): string {
+  return clips?.length ? 'Q\n'.repeat(clips.length) : '';
+}
+
+function pathOps(prim: Extract<VectorIr['prims'][number], { type: 'path' }>, fit: ArtFit, flip: (y: number) => number, sep: Separator): string {
+  const { s } = fit;
+  let ops = '';
+  if (prim.fill) ops += colorOp(sep, prim.fill.r, prim.fill.g, prim.fill.b, false);
+  if (prim.stroke) {
+    ops += colorOp(sep, prim.stroke.r, prim.stroke.g, prim.stroke.b, true);
+    ops += `${n(Math.max(prim.stroke.width * s, 0))} w\n`;
+  }
+  ops += pathGeometry(prim.subpaths, fit, flip);
   const star = prim.fillRule === 'evenodd' ? '*' : '';
   if (prim.fill && prim.stroke) ops += `B${star}\n`;
   else if (prim.fill) ops += `f${star}\n`;
@@ -231,20 +292,42 @@ function pathOps(prim: Extract<VectorIr['prims'][number], { type: 'path' }>, fit
   return ops;
 }
 
-function markOps(geo: PrintGeometry, flip: (y: number) => number, withLabels: boolean, sep: Separator): string {
+/** True when every painted colour is black-only after separation. */
+function artworkIsBlackOnly(ir: VectorIr, sep: Separator): boolean {
+  if (!sep.cmyk) return false;
+  const kOnly = (r: number, g: number, b: number): boolean => {
+    const ink = sep.resolve(r / 255, g / 255, b / 255);
+    return !ink.spot && ink.cmyk[0] < 0.001 && ink.cmyk[1] < 0.001 && ink.cmyk[2] < 0.001;
+  };
+  for (const prim of ir.prims) {
+    if (prim.type === 'path') {
+      if (prim.fill && !kOnly(prim.fill.r, prim.fill.g, prim.fill.b)) return false;
+      if (prim.stroke && !kOnly(prim.stroke.r, prim.stroke.g, prim.stroke.b)) return false;
+    } else if (prim.type === 'image') {
+      for (let i = 0; i < prim.rgb.length; i += 3) {
+        if (!kOnly(prim.rgb[i]!, prim.rgb[i + 1]!, prim.rgb[i + 2]!)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+function markOps(geo: PrintGeometry, flip: (y: number) => number, withLabels: boolean, sep: Separator, blackOnlyMarks = false): string {
   let ops = '';
   const sw = n(geo.strokeWeight);
   // Crop, bleed and registration marks print in registration ink — all four
   // plates at full strength, so every separation carries them and the pressman
   // can align them. In RGB mode that's only expressible as black, which is the
-  // stand-in this format has always used.
+  // stand-in this format has always used. A black-only document can keep the
+  // crop ticks on the K plate instead of dumping C+M+Y onto a mono job.
   const regOp = markColorOp(sep, REGISTRATION, [0, 0, 0], true);
+  const cropOp = blackOnlyMarks ? markColorOp(sep, BLACK_ONLY, [0, 0, 0], true) : regOp;
   // Rules and provenance text stay K-only: a hairline that prints 4-colour is a
   // registration problem, not a feature.
   const kOp = markColorOp(sep, BLACK_ONLY, [0, 0, 0], true);
   const kFill = markColorOp(sep, BLACK_ONLY, [0, 0, 0], false);
   for (const line of geo.primitives.lines) {
-    ops += `${regOp}${sw} w\n${n(line.x1)} ${n(flip(line.y1))} m ${n(line.x2)} ${n(flip(line.y2))} l S\n`;
+    ops += `${cropOp}${sw} w\n${n(line.x1)} ${n(flip(line.y1))} m ${n(line.x2)} ${n(flip(line.y2))} l S\n`;
   }
   for (const c of geo.primitives.circles) {
     const { cx, r } = c;
@@ -265,10 +348,10 @@ function markOps(geo: PrintGeometry, flip: (y: number) => number, withLabels: bo
     // RgbTriple here is 0–1 (cmykToRgbApprox for the ink cells), not 0–255.
     const [r, g, b] = cell.rgb;
     // In CMYK the bar becomes a real verification strip: the 'rgb' half of each
-    // pair shows what the naïve device conversion of the screen colour produces,
+    // pair shows what the selected separation of the screen colour produces,
     // the 'cmyk' half the locked ink. Side by side on press, that's exactly the
     // comparison a printer wants to eyeball.
-    const ink: Cmyk4 = cell.ink === 'rgb' ? rgbToCmyk(r, g, b) : (cell.cmyk as Cmyk4);
+    const ink: Cmyk4 = cell.ink === 'rgb' ? sep.separation.separate(r, g, b) : (cell.cmyk as Cmyk4);
     ops += markColorOp(sep, ink, [r, g, b], false);
     ops += `${n(cell.x)} ${n(flip(cell.y + cell.h))} ${n(cell.w)} ${n(cell.h)} re f\n`;
     ops += `${kOp}${sw} w ${n(cell.x)} ${n(flip(cell.y + cell.h))} ${n(cell.w)} ${n(cell.h)} re S\n`;
@@ -319,12 +402,19 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
   const { w: trimWpt, h: trimHpt } = trimSize(ir, opts);
   const bleedPt = bleedPoints(opts.bleed);
   const marks = opts.marks ?? {};
-  const geo = computePrintGeometry({ trimWpt, trimHpt, bleedPt, marks, palette: opts.palette ?? [] });
+  const geo = opts.bleedInside
+    ? computeInsideBleedGeometry({ widthPt: trimWpt, heightPt: trimHpt, bleedPt, marks })
+    : computePrintGeometry({ trimWpt, trimHpt, bleedPt, marks, palette: opts.palette ?? [] });
   const pageW = geo.page.w;
   const pageH = geo.page.h;
   const flip = (y: number): number => pageH - y;
   const withLabels = Boolean(marks.provenance) && !opts.pdfx;
-  const sep = new Separator(opts.color ?? 'rgb', opts.inkLocks ?? []);
+  const cmyk = opts.color === 'cmyk';
+  const prepared = cmyk && opts.destProfile ? prepareProfile(opts.destProfile) : null;
+  const profile = prepared?.profile ?? null;
+  const separation = prepared?.separation ?? null;
+  const sep = new Separator(opts.color ?? 'rgb', opts.inkLocks ?? [], separation ?? DEVICE_SEPARATION);
+  const fit = artFit(geo, ir, opts.bleedInside);
 
   const w = new PdfWriter();
   w.push('%PDF-1.6\n%\xE2\xE3\xCF\xD3\n');
@@ -337,25 +427,38 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
     return srgbId;
   };
 
-  // ── image XObjects (flate-compressed raw RGB) ──────────────────────────────
-  //
-  // Pixels stay sRGB in both colour modes — rasters are late-binding and a RIP
-  // separates them far better than a per-pixel device conversion here would. The
-  // colourspace is /ICCBased rather than /DeviceRGB because PDF/X-4 forbids
-  // device-dependent colour, and under a CMYK OutputIntent a /DeviceRGB image is
-  // flatly illegal. /ICCBased is device-independent, so it's valid under either
-  // intent and the file stays conformant.
+  // ── image XObjects ─────────────────────────────────────────────────────────
+  // Convert pixels with the same ICC separation as vector colours when a CMYK
+  // output profile is supplied. Without one preserve the existing sRGB images.
   const images = ir.prims.filter((p): p is Extract<typeof p, { type: 'image' }> => p.type === 'image');
   const imageIds = new Map<number, number>(); // prim index → object id
   {
-    const iccRef = images.length ? await srgbIcc() : 0;
+    const profilePixels = Boolean(separation);
+    const iccRef = images.length && !profilePixels ? await srgbIcc() : 0;
+    let pixelSeparation = images.length && separation ? latticeCache.get(separation) ?? null : null;
+    if (images.length && separation && !pixelSeparation) {
+      pixelSeparation = separationLattice(separation);
+      latticeCache.set(separation, pixelSeparation);
+    }
     let idx = 0;
     for (const prim of ir.prims) {
       if (prim.type === 'image') {
-        const compressed = await deflateBytes(prim.rgb);
+        let pixels = prim.rgb;
+        if (pixelSeparation) {
+          const count = prim.pxW * prim.pxH;
+          if (!Number.isSafeInteger(count) || count < 0 || prim.rgb.length !== count * 3) {
+            throw new Error('Image pixels are invalid; cannot convert the image to CMYK.');
+          }
+          pixels = new Uint8Array(count * 4);
+          for (let i = 0; i < count; i++) {
+            pixelSeparation(prim.rgb[i * 3]!, prim.rgb[i * 3 + 1]!, prim.rgb[i * 3 + 2]!, pixels, i * 4);
+          }
+        }
+        const compressed = await deflateBytes(pixels);
+        const colorSpace = profilePixels ? '/DeviceCMYK' : `[/ICCBased ${iccRef} 0 R]`;
         const id = w.streamObj(
           `/Type /XObject /Subtype /Image /Width ${prim.pxW} /Height ${prim.pxH} ` +
-            `/ColorSpace [/ICCBased ${iccRef} 0 R] /BitsPerComponent 8 /Filter /FlateDecode`,
+            `/ColorSpace ${colorSpace} /BitsPerComponent 8 /Filter /FlateDecode`,
           compressed,
         );
         imageIds.set(idx, id);
@@ -367,9 +470,10 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
   // ── content stream ─────────────────────────────────────────────────────────
   let content = '';
   {
-    const fit = artFit(geo, ir);
     let imgN = 0;
     for (const prim of ir.prims) {
+      const clips = (prim as ClippedPrim).clips;
+      content += clipOpen(clips, fit, flip);
       if (prim.type === 'path') {
         content += pathOps(prim, fit, flip, sep);
       } else if (prim.type === 'image') {
@@ -382,9 +486,10 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
       } else {
         throw new Error('PDF export needs outlined text.');
       }
+      content += clipClose(clips);
     }
     continueBrandPairs(geo, opts.palette ?? [], Boolean(marks.registration), pageW);
-    content += markOps(geo, flip, withLabels, sep);
+    content += markOps(geo, flip, withLabels, sep, artworkIsBlackOnly(ir, sep));
   }
   const contentId = w.streamObj('/Filter /FlateDecode', await deflateBytes(latin1(content)));
 
@@ -441,56 +546,62 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
   // The intent tells a RIP what the numbers in this file mean. RGB embeds the
   // engine's sRGB profile and is fully conformant. CMYK names the press
   // condition, and embeds a destination profile only if the caller supplied one
-  // — press profiles can't ship with the plugin for licensing reasons.
-  const intent = pdfxOutputIntentSpec(sep.cmyk ? (opts.condition ?? DEFAULT_CONDITION) : 'srgb');
-  const destBytes = sep.cmyk ? (opts.destProfile ?? null) : intent.iccBytes;
-
-  let destRef = '';
-  if (destBytes) {
-    const iccId = sep.cmyk
-      ? w.streamObj(`/N ${intent.components} /Filter /FlateDecode`, await deflateBytes(destBytes))
-      : await srgbIcc(); // identical bytes to the image colourspace — share the object
-    destRef = ` /DestOutputProfile ${iccId} 0 R`;
-  }
-  const intentId = w.beginObj();
-  // A null registry means the intent names no registry at all (a Custom
-  // condition describing the operator's own device), so the key is OMITTED
-  // rather than written empty — stringifying it put the literal text "null" in
-  // the PDF as the registry a reader should consult.
-  const registry = intent.registry ? ` /RegistryName (${esc(intent.registry)})` : '';
-  w.push(
-    `<< /Type /OutputIntent /S /${intent.subtype} ` +
-      `/OutputConditionIdentifier (${esc(intent.identifier)}) ` +
-      `/Info (${esc(intent.info)})${registry}${destRef} >>`,
-  );
-  w.endObj();
-  const intentRef = ` /OutputIntents [${intentId} 0 R]`;
-
-  // ── metadata (XMP) ─────────────────────────────────────────────────────────
-  //
-  // Honesty gate: PDF/X-4 requires an EMBEDDED destination profile. A CMYK export
-  // with only a registry name is "X-4 ready", not conformant — so the claim is
-  // dropped rather than faked, and the caller is told why. Every other X-4
-  // requirement is already met (all text is outlined, no device colour remains).
-  const claimPdfx = Boolean(opts.pdfx) && Boolean(destBytes);
-  if (opts.pdfx && !claimPdfx) {
-    opts.warn?.(
-      'PDF/X-4 not claimed: a CMYK output intent needs an embedded destination profile. ' +
-        'Add your press ICC profile, or ask your printer which condition to use.',
-    );
-  }
+  // — the bundled FOGRA39 file is an approximate example, and a printer ICC
+  // can replace it.
+  let intentRef = '';
+  let metadataId = 0;
   const documentId = makeDocumentId();
   const nowIso = new Date().toISOString();
-  const xmp = buildPdfXXmp({
-    createDate: nowIso,
-    title: opts.title,
-    creatorTool: 'Lolly Export for Penpot',
-    producer: 'Lolly engine',
-    documentId,
-    instanceId: makeDocumentId(),
-    ...(claimPdfx ? {} : { pdfxVersion: '' }),
-  });
-  const metadataId = w.streamObj('/Type /Metadata /Subtype /XML', latin1(xmp));
+  {
+    const intent = pdfxOutputIntentSpec(sep.cmyk ? (opts.condition ?? DEFAULT_CONDITION) : 'srgb',
+      profile ? { identifier: 'Custom', registry: null, info: profile.description || 'Custom CMYK output profile' } : {});
+    const destBytes = sep.cmyk ? (opts.destProfile ?? null) : intent.iccBytes;
+
+    let destRef = '';
+    if (destBytes) {
+      const iccId = sep.cmyk
+        ? w.streamObj(`/N ${intent.components} /Filter /FlateDecode`, await compressedProfile(destBytes))
+        : await srgbIcc(); // identical bytes to the image colourspace — share the object
+      destRef = ` /DestOutputProfile ${iccId} 0 R`;
+    }
+    const intentId = w.beginObj();
+    // A null registry means the intent names no registry at all (a Custom
+    // condition describing the operator's own device), so the key is OMITTED
+    // rather than written empty — stringifying it put the literal text "null" in
+    // the PDF as the registry a reader should consult.
+    const registry = intent.registry ? ` /RegistryName (${esc(intent.registry)})` : '';
+    w.push(
+      `<< /Type /OutputIntent /S /${intent.subtype} ` +
+        `/OutputConditionIdentifier (${esc(intent.identifier)}) ` +
+        `/Info (${esc(intent.info)})${registry}${destRef} >>`,
+    );
+    w.endObj();
+    intentRef = ` /OutputIntents [${intentId} 0 R]`;
+
+    // ── metadata (XMP) ─────────────────────────────────────────────────────────
+    //
+    // Honesty gate: PDF/X-4 requires an EMBEDDED destination profile. A CMYK export
+    // with only a registry name is "X-4 ready", not conformant — so the claim is
+    // dropped rather than faked, and the caller is told why. Every other X-4
+    // requirement is already met (all text is outlined, no device colour remains).
+    const profileEligibility = profile ? pdfxProfileEligibility(profile, 'CMYK') : null;
+    const claimPdfx = Boolean(opts.pdfx) && Boolean(destBytes) && (!profileEligibility || profileEligibility.ok);
+    if (opts.pdfx && !claimPdfx) {
+      opts.warn?.(profileEligibility && !profileEligibility.ok
+        ? `PDF/X-4 not claimed: ${profileEligibility.reason}.`
+        : 'PDF/X-4 not claimed: a CMYK output intent needs an embedded destination profile. Add your press ICC profile, or ask your printer which condition to use.');
+    }
+    const xmp = buildPdfXXmp({
+      createDate: nowIso,
+      title: opts.title,
+      creatorTool: 'Lolly Export for Penpot',
+      producer: 'Lolly engine',
+      documentId,
+      instanceId: makeDocumentId(),
+      ...(claimPdfx ? {} : { pdfxVersion: '' }),
+    });
+    metadataId = w.streamObj('/Type /Metadata /Subtype /XML', utf8(xmp));
+  }
 
   // ── page tree, catalog, info ───────────────────────────────────────────────
   const box = (b: { x: number; y: number; w: number; h: number }): string =>
@@ -508,16 +619,19 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
   w.push(`<< /Type /Pages /Kids [${pageId} 0 R] /Count 1 >>`);
   w.endObj();
   const catalogId = w.beginObj();
-  w.push(`<< /Type /Catalog /Pages ${pagesId} 0 R /Metadata ${metadataId} 0 R${intentRef} >>`);
+  w.push(`<< /Type /Catalog /Pages ${pagesId} 0 R${metadataId ? ` /Metadata ${metadataId} 0 R` : ''}${intentRef} >>`);
   w.endObj();
-  const infoId = w.beginObj();
-  const pdfDate = `D:${nowIso.replace(/[-:T]/g, '').slice(0, 14)}Z`;
-  w.push(
-    `<< /Title (${esc(opts.title ?? 'Penpot board')}) /Producer (Lolly engine) ` +
-      `/Creator (Lolly Export for Penpot) /CreationDate (${pdfDate}) /ModDate (${pdfDate}) ` +
-      `/Trapped /False >>`,
-  );
-  w.endObj();
+  let infoId: number | null = null;
+  {
+    infoId = w.beginObj();
+    const pdfDate = `D:${nowIso.replace(/[-:T]/g, '').slice(0, 14)}Z`;
+    w.push(
+      `<< /Title ${pdfTextString(opts.title ?? 'Penpot board')} /Producer (Lolly engine) ` +
+        `/Creator (Lolly Export for Penpot) /CreationDate (${pdfDate}) /ModDate (${pdfDate}) ` +
+        `/Trapped /False >>`,
+    );
+    w.endObj();
+  }
 
   return w.finish(catalogId, infoId, documentId);
 }

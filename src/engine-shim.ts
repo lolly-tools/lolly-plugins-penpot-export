@@ -28,6 +28,7 @@ export { parseColorToSrgb8 } from '@engine/css-color.ts';
 
 // Shared text and PDF bridges now use these parts of the engine as well.
 export { composeText } from '@engine/text-layout.ts';
+export { textReportWithStandIns } from '@engine/export-text-report.ts';
 export { parseTextDocument } from '@engine/text-story-document.ts';
 export { TextSourceError, textBoundaries } from '@engine/text-source.ts';
 export { sfntKind, woffToSfnt } from '@engine/font-convert.ts';

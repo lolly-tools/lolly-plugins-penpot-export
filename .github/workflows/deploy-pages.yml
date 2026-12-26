@@ -64,6 +64,14 @@ jobs:
         working-directory: lolly-plugins-penpot-export
         run: npm run smoke
 
+      - uses: browser-actions/setup-chrome@v1
+
+      - name: Browser export checks
+        working-directory: lolly-plugins-penpot-export
+        env:
+          LOLLY_DIR: ${{ github.workspace }}/lolly
+        run: npm run test:browser
+
       - uses: actions/upload-pages-artifact@v3
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         with:

@@ -17,8 +17,8 @@ const DEMO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="420" height="29
   <rect x="288" y="228" width="108" height="45" fill="#7bd88f"/>
 </svg>`;
 
-// Exercises the strip-text-and-retry path: "Sora" has no @font-face here, so
-// IR-based formats must warn rather than fail, and SVG/raster must still work.
+// "Sora" has no @font-face here, so outline-only formats must fail rather than
+// silently discard text, while SVG/raster can still retain the original text.
 const DEMO_TEXT_SVG = DEMO_SVG.replace(
   '</svg>',
   `<text x="40" y="286" font-family="Sora" font-size="28" fill="#18191b">Hello Penpot friends</text></svg>`,
