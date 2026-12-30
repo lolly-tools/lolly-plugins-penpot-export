@@ -19,28 +19,26 @@ Export any selected board or shape to formats Penpot doesn't do natively:
 
 ### Colour management (print formats)
 
-Print PDF, EPS and CMYK TIFF share one answer to "what ink does this RGB
-become", so all three agree plate-for-plate on the same artwork. It's a single
-seam — `src/ui/cmyk.ts`'s `Separator` — with two layers:
+Print formats use `src/ui/cmyk.ts`'s `Separator` to resolve colours:
 
 - **Ink locks** — a brand swatch whose measured CMYK (and optionally a named
   spot plate) the user enters against the board's own colours. Exact,
-  authoritative, persisted per-machine keyed by hex. Locks reuse the Lolly web
+  authoritative, persisted per-machine keyed by hex. The rest of the panel
+  settings, a loaded ICC profile and an optional local font are also kept in
+  the browser between plugin opens. Board width and height still follow the
+  current selection. Locks reuse the Lolly web
   shell's palette machinery verbatim (`buildCmykPaletteMap` /
   `assignSpotResourceNames` from `@bridge/export-pdf-vector`), so a lock set
   here behaves identically to one set in Lolly itself. In the PDF, a locked spot
   materialises a real `/Separation` object — but only for spots the artwork
   actually uses.
-- **Device conversion** — everything unlocked falls through to the engine's
-  `rgbToCmyk` (`@engine/color`): a naïve, GCR-free device separation.
-
-This is deliberately **not** a colour-managed transform — no black generation,
-no gamut mapping, no ICC maths. The chosen press condition is *declared* (PDF
-OutputIntent / TIFF `ImageDescription`) so a RIP knows what the numbers mean,
-never *applied*. Locked swatches are exact because the user measured them;
-everything else is an approximation and the UI says so. A real CMM would slot in
-behind `Separator.resolve()` without any emitter changing — that's the point of
-the seam.
+- **ICC conversion** — Print PDF CMYK separates unlocked vector colours and
+  raster pixels through a CMYK output profile. The default coated FOGRA39
+  condition loads the bundled approximate example profile; a printer ICC can
+  replace it. An invalid or unsupported profile stops the export. Ink locks
+  apply to vector colours, not raster pixels.
+- **Device conversion** — EPS and CMYK TIFF currently use the device formula
+  rather than ICC separation. Print PDF does not fall back to that formula.
 
 Plus two option groups mirroring the Lolly web shell:
 
@@ -71,7 +69,7 @@ penpot.generateFontFaces() ────────────────▶  
                                    — outlines <text> via HarfBuzz WASM
                                               │
                                    Separator (src/ui/cmyk.ts) resolves each
-                                   RGB → ink: locked swatch or engine rgbToCmyk
+                                   RGB → ink: locked swatch, ICC profile, or device formula
                                               │
                     ┌──────────────┬──────────┼──────────┬─────────────┐
                     ▼              ▼           ▼          ▼             ▼
@@ -83,8 +81,9 @@ penpot.generateFontFaces() ────────────────▶  
 The SVG→IR walk, HarfBuzz text-to-path bridge, and the EPS/EMF/DXF emitters
 are the Lolly engine + web-shell modules, imported directly from a sibling
 checkout. The RGB→ink `Separator` reuses the web shell's CMYK palette machinery
-(`@bridge/export-pdf-vector`) over the engine's `rgbToCmyk` and registered press
-conditions (`@engine/color`). The two writers this repo owns are:
+(`@bridge/export-pdf-vector`). Print PDF separates unlocked colours through the
+selected ICC profile; EPS and CMYK TIFF still use the engine's device formula
+and registered press conditions (`@engine/color`). The two writers this repo owns are:
 
 - `src/ui/pdf-emit.ts` — a minimal, dependency-free PDF serializer over the
   engine's `computePrintGeometry` (marks) and `pdfx` (XMP + output intent)
@@ -95,6 +94,12 @@ conditions (`@engine/color`). The two writers this repo owns are:
   `packTiff` (`@engine/tiff`).
 
 ## Development
+
+For Print PDF, an optional bundled coated-paper example profile is available:
+`craft-coated-fogra39.icc`, a FOGRA39-fitted approximation from the sibling
+Lolly checkout. It is CC0-1.0; provenance and licence are documented in
+`lolly/packages/node-shell/icc/README.md` and `LICENSE-CC0.md`. Confirm the
+printing condition with the printer before using the example for production.
 
 Requires a sibling checkout of the lolly repo (with `npm install` run there):
 
@@ -117,6 +122,14 @@ npm run typecheck
    `http://localhost:4402/manifest.json`
 3. Select a board, open the plugin, pick a format, export.
 
+For a multi-page PDF, choose Print PDF and select the local font if Penpot's
+font cannot be loaded. Select
+multiple boards and enable **Combine selected boards into one PDF**; the list
+shows their order and can be reordered or sorted by name. Selected boards must
+have the same dimensions. Export stops on an unsupported or incomplete page.
+Multi-page PDF/X export is not yet supported. Verify safety margins, image
+resolution, font requirements and visual fidelity with the printer.
+
 ### Standalone demo mode
 
 Opening `http://localhost:4402/` directly (outside Penpot) activates a fake
@@ -133,6 +146,18 @@ Checks PDF object offsets and page geometry, SVG physical dimensions and path
 output, and the EPS, EMF and DXF emitters. Outline-only writers refuse live text
 instead of dropping it or interpreting it as an image. Viewable samples are
 written to `node_modules/.cache/smoke-output/`. The checks run before publishing.
+
+### Browser export regression checks
+
+```bash
+npm run test:browser
+```
+
+These checks use headless Chrome to exercise font loading, text outlining,
+ICC separation, clip paths, fractional stroke widths and long compound paths.
+They need a `google-chrome` executable; set `CHROME_BIN` to use another Chromium executable.
+The Lolly sibling checkout supplies one openly licensed font fixture, and a
+second fixture and its license are included under `tests/fixtures/`.
 
 ## Deploying
 
@@ -158,8 +183,10 @@ One-time repo setting: **Settings → Pages → Source: GitHub Actions.**
 ## Known limitations / open questions (spike findings pending)
 
 - **Penpot SVG fidelity is the ceiling.** Whatever `shape.export({type:'svg'})`
-  emits is what we convert. Gradients/blends/masks that the IR walk can't
-  express fall back to rasterised patches (by design); test on real boards.
+  emits is what we convert. Clip paths are preserved as vector clips. A hard
+  vector mask becomes a clip; a mask the clip cannot express is rasterised as
+  one local image of that subtree. Gradients and blends that the IR walk can't
+  express still fall back to rasterised patches.
 - **Drop shadows convert to vector.** PDF, EPS, EMF and DXF have no blur
   primitive, so a shadow used to vanish from them entirely. It is now redrawn as
   a ramp of concentric bands at computed alphas — the blur of an edge is exactly
@@ -170,13 +197,16 @@ One-time repo setting: **Settings → Pages → Source: GitHub Actions.**
   approximated into something the source never had, and the status line says so.
 - **Fonts + CORS.** SVG/raster exports inline Penpot's fonts as data: URIs
   (CORS-permitting) so text renders correctly. The IR formats (PDF/EPS/EMF/DXF)
-  try to outline text via HarfBuzz + @font-face discovery; when the font can't
-  be fetched, the export completes **without the text** and says so in the
-  status line, instead of failing.
+  outline text via HarfBuzz + @font-face discovery; if a required font cannot
+  be used, the export fails instead of dropping the text. A local TTF or OTF
+  file can be selected when a font cannot be fetched from Penpot.
 - **Large boards** ship as one `Uint8Array` over `postMessage`; very large
   boards may need chunking.
-- The artwork maps to the **trim box** — Penpot boards have no overdraw, so
-  bleed widens the page and positions marks but does not extend artwork.
+- In the default PDF bleed mode, artwork maps to the trim box; the added bleed
+  does not extend it. For a frame that already includes bleed, select **Frame
+  already includes bleed**: the page keeps the frame size, trim is inset and
+  crop marks are drawn in the existing bleed. Other print marks require an outer
+  margin and cannot be used in that mode.
 
 ## Roadmap
 

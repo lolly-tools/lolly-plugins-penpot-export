@@ -11,18 +11,11 @@
  *     print shop can trust the file. Locks reuse the Lolly web shell's palette
  *     machinery verbatim (buildCmykPaletteMap / assignSpotResourceNames), so a
  *     lock set here behaves identically to one set in Lolly itself.
- *  2. **Device conversion.** Anything unlocked falls through to the engine's
- *     rgbToCmyk — a naïve, GCR-free device separation.
- *
- * What this is NOT: a colour-managed transform. rgbToCmyk does not consult the
- * selected press condition, does no black generation, no gamut mapping, and no
- * ICC maths. The condition is *declared* in the PDF's OutputIntent (telling a RIP
- * what the numbers are meant to mean) but never *applied*. Locked swatches are
- * exact because the user measured them; everything else is an approximation, and
- * the UI says so. A real CMM (littleCMS/wasm) would slot in behind `resolve()`
- * without any emitter changing — that is the point of this seam.
+ *  2. **Separation.** Unlocked colours use either the supplied ICC separation
+ *     or the engine's device formula when no profile was provided.
  */
-import { rgbToCmyk, CMYK_CONDITIONS, DEFAULT_CMYK_CONDITION } from '@engine/color.ts';
+import { CMYK_CONDITIONS, DEFAULT_CMYK_CONDITION } from '@engine/color.ts';
+import { DEVICE_SEPARATION, type CmykSeparation } from '@engine/cmyk-separation.ts';
 import {
   buildCmykPaletteMap,
   assignSpotResourceNames,
@@ -76,13 +69,15 @@ export class Separator {
   readonly mode: ColorMode;
   readonly paletteMap: Map<string, PaletteHit>;
   readonly spotNames: Map<string, string>;
+  readonly separation: CmykSeparation;
   /** Spot plate names referenced by the emitted content. */
   readonly usedSpots = new Set<string>();
   /** Quantised palette keys that matched, for filtering the colour bar. */
   readonly usedKeys = new Set<string>();
 
-  constructor(mode: ColorMode, locks: readonly InkLock[] = []) {
+  constructor(mode: ColorMode, locks: readonly InkLock[] = [], separation: CmykSeparation = DEVICE_SEPARATION) {
     this.mode = mode;
+    this.separation = separation;
     this.paletteMap = buildCmykPaletteMap(locks as InkLock[]);
     this.spotNames = assignSpotResourceNames(this.paletteMap);
   }
@@ -99,12 +94,12 @@ export class Separator {
 
   /**
    * RGB (0–1) → ink. A locked swatch returns its measured values (and spot, if
-   * any); everything else falls through to the engine's device conversion.
+   * any); everything else falls through to the configured separation.
    */
   resolve(r: number, g: number, b: number): ResolvedInk {
     const key = cmykKey(r, g, b);
     const hit = this.paletteMap.get(key);
-    if (!hit) return { cmyk: rgbToCmyk(r, g, b) };
+    if (!hit) return { cmyk: this.separation.separate(r, g, b) };
     this.usedKeys.add(key);
     if (hit.spot) {
       this.usedSpots.add(hit.spot.name);

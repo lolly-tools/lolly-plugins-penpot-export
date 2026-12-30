@@ -19,8 +19,10 @@ export default defineConfig({
       // index). Use a narrow shim of the text, colour and PDF exports these
       // bridges need instead of bundling the whole engine barrel.
       '@lolly/engine': resolve(HERE, 'src/engine-shim.ts'),
+      '@engine/svg-path.ts': resolve(HERE, 'src/svg-path.ts'),
       '@engine': resolve(LOLLY, 'engine/src'),
       '@bridge': resolve(LOLLY, 'shells/web/src/bridge'),
+      '@lolly-icc': resolve(LOLLY, 'packages/node-shell/icc'),
       '@lolly-tools/core/schema': resolve(LOLLY, 'packages/core/schema'),
       '@lolly-tools/core': resolve(LOLLY, 'packages/core/src'),
       // The bridge keeps its DOM-free halves in the workspace package

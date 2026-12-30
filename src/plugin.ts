@@ -42,13 +42,17 @@ penpot.ui.onMessage<UiToPlugin>(async (msg) => {
       return;
     }
     try {
-      const bytes = await shape.export({ type: 'svg' });
-      let fontCss = '';
+      let bytes: Uint8Array;
+      try {
+        bytes = await shape.export({ type: 'svg' });
+      } catch (e) {
+        throw new Error(`Penpot could not export the selected board as SVG: ${String((e as Error)?.message ?? e)}`);
+      }
+      let fontCss: string;
       try {
         fontCss = await penpot.generateFontFaces([shape]);
       } catch {
-        // Font faces are a progressive enhancement: without them, text that
-        // can't be outlined falls back to a plain <text> element downstream.
+        throw new Error('Penpot could not provide font information. Check that the fonts are available in Penpot and try again.');
       }
       send({
         type: 'svg-data',

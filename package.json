@@ -10,7 +10,8 @@
     "build": "vite build && esbuild src/plugin.ts --bundle --format=iife --outfile=dist/plugin.js && node scripts/build-info.mjs",
     "preview": "npm run build && vite preview --port 4402",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "test:browser": "node scripts/test-browser.mjs"
   },
   "dependencies": {
     "@cto.af/linebreak": "4.0.3",

@@ -159,6 +159,10 @@ body {
   gap: 6px;
 }
 
+.row + .checks {
+  margin-top: 8px;
+}
+
 .check {
   display: flex;
   align-items: center;
@@ -167,12 +171,37 @@ body {
 }
 
 .check input {
+  margin: 0;
   accent-color: var(--accent);
 }
 
 .row.stack {
   margin-top: 6px;
 }
+
+.row.stack input[type='file'] {
+  min-width: 0;
+}
+
+.font-controls {
+  display: flex;
+  gap: 6px;
+}
+
+.font-picker, .font-remove {
+  padding: 6px 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.font-picker { flex: 1; text-align: center; }
+.font-picker:focus-within, .font-remove:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.font-file-input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.font-info { overflow-wrap: anywhere; }
 
 .dials {
   display: flex;
