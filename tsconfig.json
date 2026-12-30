@@ -15,6 +15,7 @@
     "paths": {
       "@lolly/engine": ["../lolly/engine/src/index.ts"],
       "@lolly-tools/core": ["../lolly/packages/core/src/index.ts"],
+      "@lolly-tools/core/schema/*": ["../lolly/packages/core/schema/*"],
       "@lolly-tools/core/*": ["../lolly/packages/core/src/*"],
       "ajv": ["./node_modules/ajv/dist/ajv.d.ts"],
       "@engine/*": ["../lolly/engine/src/*"],

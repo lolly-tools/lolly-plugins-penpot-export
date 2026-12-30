@@ -42,3 +42,4 @@ export { buildPdfXXmp, formatPdfDate, makeDocumentId, pdfxOutputIntentSpec, PDFX
 export { isPhysical, CSS_DPI } from '@engine/units.ts';
 export { embedWatermark } from '@engine/pixel-watermark.ts';
 export { gunzip, gzip } from '@engine/gzip.ts';
+export { textReportWithStandIns } from '@engine/export-text-report.ts';
