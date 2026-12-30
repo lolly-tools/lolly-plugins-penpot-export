@@ -23,6 +23,7 @@ export default defineConfig({
       '@engine': resolve(LOLLY, 'engine/src'),
       '@bridge': resolve(LOLLY, 'shells/web/src/bridge'),
       '@lolly-icc': resolve(LOLLY, 'packages/node-shell/icc'),
+      '@lolly-tools/core/schema': resolve(LOLLY, 'packages/core/schema'),
       '@lolly-tools/core': resolve(LOLLY, 'packages/core/src'),
       // The bridge keeps its DOM-free halves in the workspace package
       // @lolly-tools/node-shell (svg-ir, pptx, net, …), whose exports map is
