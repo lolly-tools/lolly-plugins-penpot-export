@@ -67,6 +67,21 @@ const n = (v: number): string => {
 
 const esc = (s: string): string => s.replace(/[\\()]/g, (c) => `\\${c}`);
 
+// The second element of a Separation array is a PDF name, even for a plate
+// containing spaces. Escape the UTF-8 bytes, including literal number signs.
+function plateName(name: string): string {
+  if (name === 'All' || name === 'None' || name.includes('\0')) {
+    throw new Error('Choose another spot ink name. PDF reserves All, None and the null character.');
+  }
+  let token = '/';
+  for (const byte of new TextEncoder().encode(name)) {
+    const ch = String.fromCharCode(byte);
+    token += byte >= 33 && byte <= 126 && !'()<>[]{}/%#'.includes(ch)
+      ? ch : '#' + byte.toString(16).toUpperCase().padStart(2, '0');
+  }
+  return token;
+}
+
 const latin1 = (s: string): Uint8Array => {
   const out = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
@@ -404,7 +419,7 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
     w.push(`<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [${alt.map(n).join(' ')}] /N 1 >>`);
     w.endObj();
     const csId = w.beginObj();
-    w.push(`[/Separation (${esc(spotName)}) /DeviceCMYK ${fnId} 0 R]`);
+    w.push(`[/Separation ${plateName(spotName)} /DeviceCMYK ${fnId} 0 R]`);
     w.endObj();
     colorspaces += `/${resourceName} ${csId} 0 R `;
   }

@@ -10,7 +10,7 @@ Export any selected board or shape to formats Penpot doesn't do natively:
 
 | Format | What you get |
 |---|---|
-| **Print PDF** | **CMYK by default.** True physical page size (mm/cm/in/pt), bleed, crop/registration marks (full-ink on every plate), colour bars seeded with the frame's own colours, spot `/Separation` plates for locked inks, optional PDF/X-4 conformance with the press condition as output intent |
+| **Print PDF** | **CMYK by default.** True physical page size (mm/cm/in/pt), bleed, crop/registration marks (full-ink on every plate), colour bars seeded with the frame's own colours, spot `/Separation` plates for locked inks, optional PDF/X-4 metadata with the press condition as output intent. Preflight the file against the printer’s specification before delivery |
 | **Screen PDF** | RGB, page = artwork, no marks — for sharing |
 | **CMYK TIFF** | Flat `DeviceCMYK` raster (Photometric = Separated, 4 samples/px) at a chosen DPI — the raster counterpart to the CMYK PDF, for placement in InDesign/Quark. Untagged on purpose (a naïve separation shouldn't claim an ICC transform); the press condition is recorded in `ImageDescription` as provenance |
 | **SVG** | Penpot's vectors with the `@font-face` CSS inlined as data: URIs — self-contained |
