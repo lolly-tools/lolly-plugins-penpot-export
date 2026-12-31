@@ -1,6 +1,7 @@
 // Headless smoke test: feed a synthetic vector IR through every emitter and
 // sanity-check the output bytes. Bundled by scripts/smoke.sh (esbuild) and run
 // under Node — no DOM needed for these paths (irToSvg with no image prims).
+import { checkPrint } from './print-checks.ts';
 import { emitPrintPdf } from '../src/ui/pdf-emit.ts';
 import { irToSvg } from '../src/ui/svg-emit.ts';
 import { emitEps } from '@engine/eps.ts';
@@ -47,6 +48,7 @@ const assert = (cond: boolean, what: string): void => {
   console.log(`ok: ${what}`);
 };
 
+await checkPrint();
 const outputDir = 'node_modules/.cache/smoke-output';
 mkdirSync(outputDir, { recursive: true });
 
@@ -60,7 +62,7 @@ assert(pdfStr.startsWith('%PDF-1.6'), 'PDF header');
 assert(pdfStr.includes('%%EOF'), 'PDF EOF');
 assert(pdfStr.includes('/TrimBox'), 'PDF TrimBox');
 assert(pdfStr.includes('/OutputIntents'), 'PDF OutputIntent');
-assert(pdfStr.includes('GTS_PDFXVersion'), 'PDF/X claim in XMP');
+assert(!pdfStr.includes('GTS_PDFXVersion'), 'sRGB display profile withholds the PDF/X claim');
 assert(/startxref\n\d+\n%%EOF/.test(pdfStr), 'xref pointer');
 // 105mm trim + 3mm bleed + 30pt mark reach each side → 374.6pt page width
 const media = /\/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]/.exec(pdfStr)!;
@@ -78,6 +80,24 @@ entries.forEach((line, i) => {
 writeFileSync(join(outputDir, 'smoke.pdf'), pdf);
 
 const irNoImages: VectorIr = { ...ir, prims: ir.prims.filter((p) => p.type === 'path') };
+// A string in place of a name passes xref checks but loses the plate in readers.
+const spotPdf = (name: string) => emitPrintPdf(irNoImages, {
+  color: 'cmyk',
+  inkLocks: [
+    { hex: '#0c8478', cmyk: [80, 0, 35, 10], spot: { name } },
+    { hex: '#cc5577', spot: { name: 'Unused' } },
+  ],
+});
+const plate = await spotPdf('Café #1 / Proof (A)');
+const plateText = new TextDecoder('latin1').decode(plate);
+assert(plateText.includes('[/Separation /Caf#C3#A9#20#231#20#2F#20Proof#20#28A#29 /DeviceCMYK '), 'spot plate is an escaped PDF name');
+assert(!plateText.includes('/Unused'), 'unused spot omitted');
+assert(plateText.includes('/C1 [0.8 0 0.35 0.1]'), 'spot process alternate');
+writeFileSync(join(outputDir, 'spot.pdf'), plate);
+for (const reserved of ['All', 'None', 'Ink\0Name']) {
+  await rejects(spotPdf(reserved), /Choose another spot ink name/);
+}
+
 const svg = irToSvg(irNoImages, { width: 105, height: 74, unit: 'mm' });
 assert(svg.includes('viewBox="0 0 400 300"'), 'SVG viewBox');
 assert(svg.includes('width="105mm"'), 'SVG physical width');

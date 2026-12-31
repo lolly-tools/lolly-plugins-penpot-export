@@ -1,27 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-/**
- * Colour management for the print formats — the single answer to "what ink does
- * this RGB become", shared by the PDF, EPS and TIFF emitters so all three agree
- * plate-for-plate on the same artwork.
- *
- * Two layers, in priority order:
- *
- *  1. **Ink locks.** A brand swatch whose measured CMYK (and optionally a named
- *     spot) the user has entered. Exact, authoritative, and the whole reason a
- *     print shop can trust the file. Locks reuse the Lolly web shell's palette
- *     machinery verbatim (buildCmykPaletteMap / assignSpotResourceNames), so a
- *     lock set here behaves identically to one set in Lolly itself.
- *  2. **Device conversion.** Anything unlocked falls through to the engine's
- *     rgbToCmyk — a naïve, GCR-free device separation.
- *
- * What this is NOT: a colour-managed transform. rgbToCmyk does not consult the
- * selected press condition, does no black generation, no gamut mapping, and no
- * ICC maths. The condition is *declared* in the PDF's OutputIntent (telling a RIP
- * what the numbers are meant to mean) but never *applied*. Locked swatches are
- * exact because the user measured them; everything else is an approximation, and
- * the UI says so. A real CMM (littleCMS/wasm) would slot in behind `resolve()`
- * without any emitter changing — that is the point of this seam.
- */
+// Exact brand locks take priority. Print PDF can use a supplied press profile
+// for unlocked colours. Without one, use the same device formula as EPS and TIFF.
+import { parseIccProfile } from '@engine/icc.ts';
+import { pdfxProfileEligibility } from '@engine/pdfx.ts';
+import { iccSeparation, type SeparateRgb } from '@engine/cmyk-separation.ts';
 import { rgbToCmyk, CMYK_CONDITIONS, DEFAULT_CMYK_CONDITION } from '@engine/color.ts';
 import {
   buildCmykPaletteMap,
@@ -31,6 +13,23 @@ import {
   type BrandPaletteEntry,
   type PaletteHit,
 } from '@bridge/export-pdf-vector.ts';
+
+export const MAX_PROFILE_BYTES = 16 * 1024 * 1024;
+
+/** Read one press profile for both ink conversion and the PDF output intent. */
+export function pressProfile(bytes: Uint8Array, convert: boolean) {
+  if (bytes.length > MAX_PROFILE_BYTES) throw new Error('Choose a CMYK press profile up to 16 MB.');
+  const profile = parseIccProfile(bytes);
+  if (!profile || profile.deviceClass !== 'prtr' || profile.dataColourSpace !== 'CMYK' || profile.nChannels !== 4) {
+    throw new Error('Choose a CMYK output profile from your printer.');
+  }
+  // A usable press transform can have a newer ICC version than PDF/X-4 allows.
+  const eligibility = pdfxProfileEligibility(profile, 'CMYK');
+  if (!convert) return { separate: rgbToCmyk, eligibility };
+  const transform = iccSeparation(profile);
+  if (!transform) throw new Error('This profile cannot separate colours. Ask for a CMYK profile with both conversion tables.');
+  return { separate: transform.separate, eligibility };
+}
 
 export type ColorMode = 'rgb' | 'cmyk';
 export type Cmyk4 = [number, number, number, number];
@@ -81,9 +80,9 @@ export class Separator {
   /** Quantised palette keys that matched, for filtering the colour bar. */
   readonly usedKeys = new Set<string>();
 
-  constructor(mode: ColorMode, locks: readonly InkLock[] = []) {
+  constructor(mode: ColorMode, locks: readonly InkLock[] = [], readonly separate: SeparateRgb = rgbToCmyk) {
     this.mode = mode;
-    this.paletteMap = buildCmykPaletteMap(locks as InkLock[]);
+    this.paletteMap = buildCmykPaletteMap(locks as InkLock[], separate);
     this.spotNames = assignSpotResourceNames(this.paletteMap);
   }
 
@@ -99,12 +98,12 @@ export class Separator {
 
   /**
    * RGB (0–1) → ink. A locked swatch returns its measured values (and spot, if
-   * any); everything else falls through to the engine's device conversion.
+   * any). The selected separation converts unlocked colours.
    */
   resolve(r: number, g: number, b: number): ResolvedInk {
     const key = cmykKey(r, g, b);
     const hit = this.paletteMap.get(key);
-    if (!hit) return { cmyk: rgbToCmyk(r, g, b) };
+    if (!hit) return { cmyk: this.separate(r, g, b) };
     this.usedKeys.add(key);
     if (hit.spot) {
       this.usedSpots.add(hit.spot.name);

@@ -9,7 +9,7 @@ import { HDR_DIAL_DEFAULTS } from './raster.ts';
 import { UNITS, parseDimension, toUnit, type Unit } from '@engine/units.ts';
 import { isEmbedded, installDemoHost } from './demo.ts';
 import {
-  PRESS_CONDITIONS, DEFAULT_CONDITION, loadInkLocks, saveInkLocks, locksForPalette, isLocked,
+  PRESS_CONDITIONS, DEFAULT_CONDITION, MAX_PROFILE_BYTES, pressProfile, loadInkLocks, saveInkLocks, locksForPalette, isLocked,
   type ColorMode, type InkLock,
 } from './cmyk.ts';
 import { extractSvgPalette } from './protect.ts';
@@ -122,10 +122,12 @@ interface FormState {
   height: string;
   dpi: string;
   bleed: string;
+  boardIncludesBleed: boolean;
   crop: boolean;
   registration: boolean;
   colorBars: boolean;
   pdfx: boolean;
+  liveText: boolean;
   // colour management (pdf/eps/tiff) — the mode is remembered per format, so
   // choosing RGB for an EPS doesn't quietly change what a Print PDF exports.
   colorModes: Partial<Record<OutputFormat, ColorMode>>;
@@ -153,10 +155,12 @@ const form: FormState = {
   height: '',
   dpi: '300',
   bleed: '3',
+  boardIncludesBleed: false,
   crop: true,
   registration: false,
   colorBars: false,
   pdfx: false,
+  liveText: false,
   colorModes: {},
   condition: DEFAULT_CONDITION,
   destProfile: null,
@@ -271,6 +275,7 @@ function render(): void {
     const btn = el('button', { class: `fmt${form.format === f.id ? ' active' : ''}`, type: 'button', title: f.hint }, f.label);
     btn.addEventListener('click', () => {
       form.format = f.id;
+      if (form.boardIncludesBleed) syncHeight();
       render();
     });
     fmt.append(btn);
@@ -284,22 +289,34 @@ function render(): void {
   if (!form.width) syncSizeFields();
   const aspect = t.width > 0 && t.height > 0 ? t.width / t.height : 1;
   const round2 = (v: number): string => String(Math.round(v * 100) / 100);
+  // Lock the board ratio across the outside edges, even when the fields
+  // describe the smaller finished piece. Convert both bleed edges to the UI unit.
+  const edges = (): number => {
+    if (form.format !== 'pdf' || !form.boardIncludesBleed) return 0;
+    const bleed = parseDimension(String(Math.max(0, Number(form.bleed) || 0)) + 'mm');
+    return bleed ? 2 * toUnit(bleed, form.unit) : 0;
+  };
   const sizeRow = el('div', { class: 'row' });
   const wIn = el('input', { type: 'number', min: '0', step: 'any', value: form.width }) as HTMLInputElement;
   const hIn = el('input', { type: 'number', min: '0', step: 'any', value: form.height }) as HTMLInputElement;
-  wIn.addEventListener('input', () => {
-    form.width = wIn.value;
-    const w = Number(wIn.value);
+  const syncHeight = (): void => {
+    const w = Number(form.width);
+    const margin = edges();
     if (w > 0) {
-      form.height = round2(w / aspect);
+      form.height = round2((w + margin) / aspect - margin);
       hIn.value = form.height;
     }
+  };
+  wIn.addEventListener('input', () => {
+    form.width = wIn.value;
+    syncHeight();
   });
   hIn.addEventListener('input', () => {
     form.height = hIn.value;
     const h = Number(hIn.value);
     if (h > 0) {
-      form.width = round2(h * aspect);
+      const margin = edges();
+      form.width = round2((h + margin) * aspect - margin);
       wIn.value = form.width;
     }
   });
@@ -310,8 +327,9 @@ function render(): void {
     syncSizeFields();
     render();
   });
+  if (form.format === 'pdf' && form.boardIncludesBleed) syncHeight();
   sizeRow.append(wIn, el('span', { class: 'x' }, '×'), hIn, unitSel);
-  app.append(el('label', { class: 'section' }, 'Size'), sizeRow);
+  app.append(el('label', { class: 'section' }, form.format === 'pdf' ? 'Trim size' : 'Size'), sizeRow);
 
   // dpi (raster + physical vector)
   const needsDpi = form.format !== 'svg' && form.format !== 'dxf';
@@ -322,7 +340,7 @@ function render(): void {
     app.append(el('label', { class: 'section' }, 'Resolution'), dpiRow);
   }
 
-  type BoolKey = 'crop' | 'registration' | 'colorBars' | 'pdfx' | 'c2pa' | 'imprint' | 'hdr';
+  type BoolKey = 'liveText' | 'boardIncludesBleed' | 'crop' | 'registration' | 'colorBars' | 'pdfx' | 'c2pa' | 'imprint' | 'hdr';
   const check = (parent: HTMLElement, key: BoolKey, label: string, onchange?: () => void): void => {
     const input = el('input', form[key] ? { type: 'checkbox', checked: '' } : { type: 'checkbox' }) as HTMLInputElement;
     input.addEventListener('change', () => {
@@ -335,17 +353,26 @@ function render(): void {
   // print options
   if (form.format === 'pdf') {
     const bleedIn = el('input', { type: 'number', min: '0', step: 'any', value: form.bleed }) as HTMLInputElement;
-    bleedIn.addEventListener('input', () => (form.bleed = bleedIn.value));
+    bleedIn.addEventListener('input', () => {
+      form.bleed = bleedIn.value;
+      if (form.boardIncludesBleed) syncHeight();
+    });
     app.append(
       el('label', { class: 'section' }, 'Bleed'),
       el('div', { class: 'row' }, bleedIn, el('span', { class: 'suffix' }, 'mm')),
     );
     const checks = el('div', { class: 'checks' });
+    const bleedOptions = el('div', { class: 'checks' });
+    check(bleedOptions, 'boardIncludesBleed', 'Board already includes bleed', () => { syncHeight(); render(); });
+    app.append(bleedOptions, el('p', { class: 'hint' }, form.boardIncludesBleed
+      ? 'Enter the finished trim size above. The board must include bleed on every side.'
+      : 'Only a solid board background extends automatically. Include bleed in the board for edge photos.'));
     check(checks, 'crop', 'Crop marks');
     check(checks, 'registration', 'Registration marks');
     check(checks, 'colorBars', 'Colour bars (uses the frame’s colours)');
-    check(checks, 'pdfx', 'PDF/X-4 metadata');
-    app.append(el('label', { class: 'section' }, 'Print marks'), checks);
+    check(checks, 'liveText', 'Keep live text with embedded fonts');
+    check(checks, 'pdfx', 'PDF/X-4 metadata', render);
+    app.append(el('label', { class: 'section' }, 'Print options'), checks);
   }
 
   // colour management — the formats that can carry ink
@@ -368,7 +395,46 @@ function render(): void {
       app.append(modes);
     }
 
-    if (mode === 'cmyk') {
+    if (form.format === 'pdf') {
+      const iccIn = el('input', { type: 'file', accept: '.icc,.icm', ...(busy ? { disabled: '' } : {}) }) as HTMLInputElement;
+      iccIn.addEventListener('change', async () => {
+        const file = iccIn.files?.[0];
+        if (!file || busy) return;
+        busy = true;
+        form.destProfile = null;
+        form.destProfileName = '';
+        setStatus('Checking press profile…', 'busy');
+        try {
+          if (file.size > MAX_PROFILE_BYTES) throw new Error('Choose a CMYK press profile up to 16 MB.');
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          pressProfile(bytes, mode === 'cmyk');
+          form.destProfile = bytes;
+          form.destProfileName = file.name;
+          setStatus('', 'idle');
+        } catch (err) {
+          setStatus((err as Error).message, 'error');
+        } finally {
+          busy = false;
+          render();
+        }
+      });
+      app.append(el('label', { class: 'section' }, 'CMYK press profile'), el('div', { class: 'row stack' }, iccIn));
+      if (form.destProfile) {
+        const clear = el('button', { type: 'button', class: 'scan' }, 'Remove profile');
+        clear.addEventListener('click', () => {
+          form.destProfile = null;
+          form.destProfileName = '';
+          render();
+        });
+        app.append(el('p', { class: 'hint' }, form.destProfileName), clear);
+      }
+      app.append(el('p', { class: 'hint' }, mode === 'rgb'
+        ? 'Artwork stays sRGB. Your printer separates the colours.'
+        : form.destProfile ? 'The profile converts unlocked vector colours. Pictures stay sRGB.'
+          : 'Unlocked vector colours use device CMYK. Pictures stay sRGB.'));
+      if (form.pdfx) app.append(el('p', { class: 'hint' }, 'PDF/X-4 needs a press profile. Preflight before printing.'));
+    }
+    if (mode === 'cmyk' && (form.format !== 'pdf' || !form.destProfile)) {
       const condSel = el('select') as HTMLSelectElement;
       for (const c of PRESS_CONDITIONS) {
         condSel.append(el('option', c.id === form.condition ? { value: c.id, selected: '' } : { value: c.id }, c.label));
@@ -379,35 +445,9 @@ function render(): void {
       });
       app.append(el('label', { class: 'section' }, 'Press condition'), el('div', { class: 'row' }, condSel));
 
-      // The honest caveat, stated where the decision is made rather than buried
-      // in a README: unlocked colours are converted, not colour-managed.
-      app.append(
-        el('p', { class: 'hint' },
-          'Colours are converted to device CMYK — the press condition is declared for the RIP, not applied. ' +
-          'Lock your brand inks below to get exact values.'),
-      );
-
-      if (form.format === 'pdf') {
-        const iccIn = el('input', { type: 'file', accept: '.icc,.icm' }) as HTMLInputElement;
-        iccIn.addEventListener('change', () => {
-          const file = iccIn.files?.[0];
-          if (!file) return;
-          void file.arrayBuffer().then((buf) => {
-            form.destProfile = new Uint8Array(buf);
-            form.destProfileName = file.name;
-            render();
-          });
-        });
-        app.append(
-          el('label', { class: 'section' }, 'Destination profile'),
-          el('div', { class: 'row stack' }, iccIn),
-          el('p', { class: 'hint' },
-            form.destProfileName
-              ? `Embedding ${form.destProfileName} — PDF/X-4 can be claimed.`
-              : 'Optional. PDF/X-4 requires an embedded destination profile; without one the export stays valid but drops the conformance claim. Your printer can supply the .icc for their press.'),
-        );
-      }
-
+      app.append(el('p', { class: 'hint' }, 'Names the printing condition. Lock inks for exact CMYK values.'));
+    }
+    if (mode === 'cmyk') {
       // ── ink locks ────────────────────────────────────────────────────────
       const rows = boardColors.length ? locksForPalette(boardColors, inkLocks) : inkLocks;
       const locksBox = el('div', { class: 'locks' });
@@ -552,6 +592,9 @@ async function doExport(): Promise<void> {
     installFontCss(data.fontCss);
     const svgText = new TextDecoder().decode(data.bytes);
     setStatus('Converting…', 'busy');
+    if (form.format === 'pdf' && (!(Number(form.width) > 0) || !(Number(form.height) > 0))) {
+      throw new Error('Enter a positive trim width and height.');
+    }
     const result = await convert(svgText, {
       format: form.format,
       fontCss: data.fontCss,
@@ -569,6 +612,8 @@ async function doExport(): Promise<void> {
           bleed: form.registration,
         },
         pdfx: form.pdfx,
+        liveText: form.liveText,
+        boardIncludesBleed: form.boardIncludesBleed,
       },
       color: {
         mode: colorMode(),

@@ -95,7 +95,7 @@ export interface ConvertResult {
   bytes: Uint8Array;
   mime: string;
   ext: string;
-  /** Text runs the walk could not outline (missing/CORS-blocked fonts). */
+  /** Format limits and preflight notes for the exported board. */
   warnings: string[];
 }
 
@@ -210,7 +210,7 @@ function mountSvg(svgText: string): { svg: SVGSVGElement; dispose: () => void } 
   return { svg, dispose: () => holder.remove() };
 }
 
-export async function svgToIr(svgText: string, label: string): Promise<{ ir: VectorIr; warnings: string[] }> {
+export async function svgToIr(svgText: string, label: string, liveText = false): Promise<{ ir: VectorIr; warnings: string[] }> {
   const warnings: string[] = [];
   collected = [];
   const { svg, dispose } = mountSvg(svgText);
@@ -218,29 +218,24 @@ export async function svgToIr(svgText: string, label: string): Promise<{ ir: Vec
     const walk = (root: SVGSVGElement) =>
       svgDomToIr(root, {
         host,
-        textMode: 'outline',
+        textMode: liveText ? 'live' : 'outline',
         getComputedStyle: (el: Element) => window.getComputedStyle(el),
         label,
       });
-    try {
-      const ir = await walk(svg);
-      return { ir, warnings };
-    } catch (e) {
-      // The IR walk hard-fails when a <text> run can't be outlined (font
-      // missing or CORS-blocked). Don't let that block the whole export:
-      // retry without the text nodes and say so.
-      if (!svg.querySelector('text')) throw e;
-      for (const t of Array.from(svg.querySelectorAll('text'))) t.remove();
-      const ir = await walk(svg);
-      warnings.push('Text could not be converted to outlines (font unavailable) and was left out of this format.');
-      return { ir, warnings };
+    // A missing font must stop delivery. Retrying without text can lose every
+    // label on an otherwise correctly drawn board.
+    const text = Array.from(svg.querySelectorAll('text')).filter(el => el.textContent?.trim() && !el.closest('defs,clipPath,mask'));
+    if (liveText && !text.length) warnings.push('No live text in the source SVG. Letters may already be outlines.');
+    if (liveText && text.some(el => el.children.length || el.hasAttribute('textLength') || el.hasAttribute('rotate'))) {
+      throw new Error('Styled text runs need outlines. Turn off live text or simplify the text.');
     }
+    const ir = await walk(svg);
+    if (liveText && ir.prims.filter(p => p.type === 'text').length !== text.length) {
+      throw new Error('Some text cannot stay live. Choose outlines or simplify the text.');
+    }
+    return { ir, warnings };
   } finally {
     dispose();
-    // In a `finally` so both return paths get them, and safe there because the
-    // returned object holds a REFERENCE to this array — the pushes land before the
-    // caller sees it.
-    //
     // Deduped: one unconvertible filter referenced by twenty shapes is one problem,
     // and twenty copies of the same sentence is not a status line.
     for (const m of new Set(collected)) {
@@ -314,7 +309,7 @@ async function render(svgText: string, opts: ConvertOpts, emitOpts: VectorEmitOp
   }
 
   const label = opts.format === 'pdf-screen' ? 'PDF' : opts.format.toUpperCase();
-  const { ir, warnings } = await svgToIr(svgText, label);
+  const { ir, warnings } = await svgToIr(svgText, label, opts.format === 'pdf' && opts.pdf?.liveText);
   const locks = opts.color?.inkLocks ?? [];
 
   switch (opts.format) {

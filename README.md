@@ -10,37 +10,23 @@ Export any selected board or shape to formats Penpot doesn't do natively:
 
 | Format | What you get |
 |---|---|
-| **Print PDF** | **CMYK by default.** True physical page size (mm/cm/in/pt), bleed, crop/registration marks (full-ink on every plate), colour bars seeded with the frame's own colours, spot `/Separation` plates for locked inks, optional PDF/X-4 conformance with the press condition as output intent |
+| **Print PDF** | **CMYK by default.** True physical page size (mm/cm/in/pt), bleed, crop/registration marks (full-ink on every plate), colour bars seeded with the frame's own colours, spot `/Separation` plates for locked inks, optional PDF/X-4 metadata with the press condition as output intent. Preflight the file against the printer’s specification before delivery |
 | **Screen PDF** | RGB, page = artwork, no marks — for sharing |
 | **CMYK TIFF** | Flat `DeviceCMYK` raster (Photometric = Separated, 4 samples/px) at a chosen DPI — the raster counterpart to the CMYK PDF, for placement in InDesign/Quark. Untagged on purpose (a naïve separation shouldn't claim an ICC transform); the press condition is recorded in `ImageDescription` as provenance |
 | **SVG** | Penpot's vectors with the `@font-face` CSS inlined as data: URIs — self-contained |
 | **EPS / EMF / DXF** | PostScript (RGB or CMYK), Windows metafile (vector paste into Office), CAD outlines |
 | **PNG / JPEG / WebP** | Raster at a chosen DPI, with the density written into the file (PNG `pHYs`, JFIF density) |
 
-### Colour management (print formats)
+### Preparing a print PDF
 
-Print PDF, EPS and CMYK TIFF share one answer to "what ink does this RGB
-become", so all three agree plate-for-plate on the same artwork. It's a single
-seam — `src/ui/cmyk.ts`'s `Separator` — with two layers:
+Ask the printer for the trim size, bleed, colour space, output profile and treatment of black type. Preflight a sample before delivery.
 
-- **Ink locks** — a brand swatch whose measured CMYK (and optionally a named
-  spot plate) the user enters against the board's own colours. Exact,
-  authoritative, persisted per-machine keyed by hex. Locks reuse the Lolly web
-  shell's palette machinery verbatim (`buildCmykPaletteMap` /
-  `assignSpotResourceNames` from `@bridge/export-pdf-vector`), so a lock set
-  here behaves identically to one set in Lolly itself. In the PDF, a locked spot
-  materialises a real `/Separation` object — but only for spots the artwork
-  actually uses.
-- **Device conversion** — everything unlocked falls through to the engine's
-  `rgbToCmyk` (`@engine/color`): a naïve, GCR-free device separation.
-
-This is deliberately **not** a colour-managed transform — no black generation,
-no gamut mapping, no ICC maths. The chosen press condition is *declared* (PDF
-OutputIntent / TIFF `ImageDescription`) so a RIP knows what the numbers mean,
-never *applied*. Locked swatches are exact because the user measured them;
-everything else is an approximation and the UI says so. A real CMM would slot in
-behind `Separator.resolve()` without any emitter changing — that's the point of
-the seam.
+- **Printer separates RGB.** Choose RGB. The artwork keeps its sRGB profile. A supplied CMYK press profile identifies the output condition for the RIP.
+- **Supply CMYK.** Ink locks take priority. The press profile converts unlocked vector colours, keeping neutral text on the black plate. Without a profile, unlocked colours use device CMYK. Placed images stay tagged sRGB in both modes. Check mixed colour spaces with the printer.
+- **Ink locks.** Set all four percentages or a spot name for a board swatch. PDF separations use named plates only when the artwork uses them. EPS and TIFF use process values. Locks are saved locally by colour.
+- **Type.** The default is outlines. Select **Keep live text with embedded fonts** for simple text with an available TrueType face that permits subsetting. The exporter pins variable font settings and embeds the glyphs it uses. If a run cannot stay live, simplify the text or choose outlines. Text already converted to paths by Penpot cannot become live again.
+- **Bleed.** A solid full-board background extends without scaling the design. For photos or edge detail, draw the bleed and select **Board already includes bleed**. For 210 × 297 mm trim with 3 mm bleed, supply a 216 × 303 mm board and enter 210 × 297 mm as the finished size.
+- **PDF/X-4 metadata.** Supply an eligible CMYK output profile. A display profile alone cannot support this claim. Confirm compliance with the printer's preflight preset.
 
 Plus two option groups mirroring the Lolly web shell:
 
@@ -68,10 +54,10 @@ penpot.generateFontFaces() ────────────────▶  
                                               ▼
                                    svgDomToIr()  (lolly web-shell bridge)
                                    — walks the SVG into a flat vector IR
-                                   — outlines <text> via HarfBuzz WASM
+                                   — shapes text with HarfBuzz WASM
                                               │
                                    Separator (src/ui/cmyk.ts) resolves each
-                                   RGB → ink: locked swatch or engine rgbToCmyk
+                                   RGB → ink via a lock, profile or device CMYK
                                               │
                     ┌──────────────┬──────────┼──────────┬─────────────┐
                     ▼              ▼           ▼          ▼             ▼
@@ -127,6 +113,8 @@ exercised — and browser-automated — without a Penpot instance.
 
 ```bash
 npm run smoke
+# With Chromium and the sibling Lolly workspace installed
+node scripts/print-browser.mjs
 ```
 
 Checks PDF object offsets and page geometry, SVG physical dimensions and path
@@ -170,14 +158,9 @@ One-time repo setting: **Settings → Pages → Source: GitHub Actions.**
   approximated into something the source never had, and the status line says so.
 - **Fonts + CORS.** SVG/raster exports inline Penpot's fonts as data: URIs
   (CORS-permitting) so text renders correctly. The IR formats (PDF/EPS/EMF/DXF)
-  try to outline text via HarfBuzz + @font-face discovery; when the font can't
-  be fetched, the export completes **without the text** and says so in the
-  status line, instead of failing.
+  need the face for each text run. A failed outline stops export so the saved file cannot silently lose the entire text layer.
 - **Large boards** ship as one `Uint8Array` over `postMessage`; very large
   boards may need chunking.
-- The artwork maps to the **trim box** — Penpot boards have no overdraw, so
-  bleed widens the page and positions marks but does not extend artwork.
-
 ## Roadmap
 
 - The `HostV1` bridge shell — running any Lolly community tool inside Penpot and
