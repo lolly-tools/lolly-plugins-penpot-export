@@ -47,8 +47,7 @@ penpot.ui.onMessage<UiToPlugin>(async (msg) => {
       try {
         fontCss = await penpot.generateFontFaces([shape]);
       } catch {
-        // Font faces are a progressive enhancement: without them, text that
-        // can't be outlined falls back to a plain <text> element downstream.
+        // SVG can still carry text. Print export stops if it cannot resolve a face.
       }
       send({
         type: 'svg-data',

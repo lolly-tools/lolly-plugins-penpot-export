@@ -1,6 +1,7 @@
 // Headless smoke test: feed a synthetic vector IR through every emitter and
 // sanity-check the output bytes. Bundled by scripts/smoke.sh (esbuild) and run
 // under Node — no DOM needed for these paths (irToSvg with no image prims).
+import { checkPrint } from './print-checks.ts';
 import { emitPrintPdf } from '../src/ui/pdf-emit.ts';
 import { irToSvg } from '../src/ui/svg-emit.ts';
 import { emitEps } from '@engine/eps.ts';
@@ -47,6 +48,7 @@ const assert = (cond: boolean, what: string): void => {
   console.log(`ok: ${what}`);
 };
 
+await checkPrint();
 const outputDir = 'node_modules/.cache/smoke-output';
 mkdirSync(outputDir, { recursive: true });
 
@@ -60,7 +62,7 @@ assert(pdfStr.startsWith('%PDF-1.6'), 'PDF header');
 assert(pdfStr.includes('%%EOF'), 'PDF EOF');
 assert(pdfStr.includes('/TrimBox'), 'PDF TrimBox');
 assert(pdfStr.includes('/OutputIntents'), 'PDF OutputIntent');
-assert(pdfStr.includes('GTS_PDFXVersion'), 'PDF/X claim in XMP');
+assert(!pdfStr.includes('GTS_PDFXVersion'), 'sRGB display profile withholds the PDF/X claim');
 assert(/startxref\n\d+\n%%EOF/.test(pdfStr), 'xref pointer');
 // 105mm trim + 3mm bleed + 30pt mark reach each side → 374.6pt page width
 const media = /\/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]/.exec(pdfStr)!;

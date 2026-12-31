@@ -1,22 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 /**
- * Vector IR → print-grade PDF, written byte-by-byte (no jsPDF/pdf-lib — the
- * IR is only M/L/C paths, solid fills/strokes, and opaque RGB images, so a
- * few hundred lines of real PDF beats a dependency).
- *
- * Print geometry (bleed box, crop/registration marks, colour bars) comes from
- * the engine's computePrintGeometry, PDF/X-4 metadata (XMP packet + sRGB
- * OutputIntent with embedded ICC) from the engine's pdfx module. Artwork maps
- * onto the trim box: Penpot boards have no overdraw past their edges, so a
- * requested bleed widens the page and positions the marks, but the artwork
- * itself stops at trim.
- *
- * PDF/X-4 conformance note: with `pdfx` on we claim GTS_PDFXVersion — honest
- * here because every glyph is already outlined (no fonts to embed) and the
- * sRGB OutputIntent embeds its ICC profile. Provenance labels use unembedded
- * Helvetica, so with `pdfx` on the label primitive is skipped.
+ * Print PDF from Lolly vector IR. Keep marks outside the artwork clip.
+ * The press profile and painted colours are selected independently so a
+ * printer can separate tagged RGB or accept pre-separated vectors.
  */
-import type { VectorIr, VectorEmitOpts } from '@engine/emf.ts';
+import type { VectorIr, VectorEmitOpts, Rgb } from '@engine/emf.ts';
 import {
   computePrintGeometry,
   PRINT_MARK_DEFAULTS,
@@ -26,13 +14,17 @@ import {
 } from '@engine/print-marks.ts';
 import { buildPdfXXmp, makeDocumentId, pdfxOutputIntentSpec } from '@engine/pdfx.ts';
 import { parseDimension, toPoints, CSS_DPI } from '@engine/units.ts';
-import { srgbIccProfile, rgbToCmyk } from '@engine/color.ts';
+import { srgbIccProfile } from '@engine/color.ts';
 import { deflateBytes } from '@bridge/export-image-meta.ts';
-import { Separator, REGISTRATION, BLACK_ONLY, DEFAULT_CONDITION, type Cmyk4, type ColorMode, type InkLock } from './cmyk.ts';
+import { backgroundInk } from './pdf-bleed.ts';
+import { Separator, pressProfile, REGISTRATION, BLACK_ONLY, DEFAULT_CONDITION, type Cmyk4, type ColorMode, type InkLock } from './cmyk.ts';
 
 export interface PrintPdfOpts extends VectorEmitOpts {
   /** Bleed as a dimension string ('3mm') or points; 0/undefined = none. */
   bleed?: string | number;
+  /** The board includes the full bleed. The dimensions still describe the cut. */
+  boardIncludesBleed?: boolean;
+  liveText?: boolean;
   marks?: PrintMarksFlags;
   /** Frame colours shown as swatch pairs in the colour bar. */
   palette?: PaletteSwatch[];
@@ -70,7 +62,7 @@ const esc = (s: string): string => s.replace(/[\\()]/g, (c) => `\\${c}`);
 // The second element of a Separation array is a PDF name, even for a plate
 // containing spaces. Escape the UTF-8 bytes, including literal number signs.
 function plateName(name: string): string {
-  if (name === 'All' || name === 'None' || name.includes('\0')) {
+  if (!name.trim() || name === 'All' || name === 'None' || name.includes('\0')) {
     throw new Error('Choose another spot ink name. PDF reserves All, None and the null character.');
   }
   let token = '/';
@@ -89,7 +81,7 @@ const latin1 = (s: string): Uint8Array => {
 };
 
 /** Incremental PDF writer: objects appended in order, xref built at the end. */
-class PdfWriter {
+export class PdfWriter {
   private parts: Uint8Array[] = [];
   private length = 0;
   private offsets: number[] = [0]; // object number → byte offset (0 unused)
@@ -153,7 +145,7 @@ function bleedPoints(bleed: string | number | undefined): number {
   if (bleed == null) return 0;
   if (typeof bleed === 'number') return Math.max(0, bleed);
   const dim = parseDimension(bleed, 'mm');
-  return dim ? toPoints(dim) : 0;
+  return dim ? Math.max(0, toPoints(dim)) : 0;
 }
 
 /** Trim size in points from the emit opts, falling back to CSS px at 96dpi. */
@@ -176,8 +168,11 @@ interface ArtFit {
   oy: number;
 }
 
-function artFit(geo: PrintGeometry, ir: VectorIr): ArtFit {
-  const trim = geo.boxes.trim;
+function artFit(geo: PrintGeometry, ir: VectorIr, includesBleed: boolean): ArtFit {
+  const trim = includesBleed ? geo.boxes.bleed : geo.boxes.trim;
+  if (includesBleed && Math.abs((ir.width / ir.height) / (trim.w / trim.h) - 1) > 0.001) {
+    throw new Error('The board proportions must match the trim size plus bleed on all four sides.');
+  }
   const s = Math.min(trim.w / ir.width, trim.h / ir.height);
   return {
     s,
@@ -196,21 +191,28 @@ function artFit(geo: PrintGeometry, ir: VectorIr): ArtFit {
 const inkOp = (c: Cmyk4, stroking: boolean): string =>
   `${n(c[0])} ${n(c[1])} ${n(c[2])} ${n(c[3])} ${stroking ? 'K' : 'k'}\n`;
 
-/** Paint an 8-bit RGB triple in whichever space this export is emitting. */
-function colorOp(sep: Separator, r: number, g: number, b: number, stroking: boolean): string {
+function paint(sep: Separator, rgb: Rgb | null | undefined, stroke: boolean) {
+  if (!rgb) return { op: '', black: false };
+  const r = rgb.r / 255, g = rgb.g / 255, b = rgb.b / 255;
   if (!sep.cmyk) {
-    const op = stroking ? 'RG' : 'rg';
-    return `${n(r / 255)} ${n(g / 255)} ${n(b / 255)} ${op}\n`;
+    return { op: [r, g, b].map(n).join(' ') + (stroke ? ' RG\n' : ' rg\n'), black: false };
   }
-  const ink = sep.resolve(r / 255, g / 255, b / 255);
+  const ink = sep.resolve(r, g, b);
   if (ink.spot) {
-    // A spot plate is its own colourspace painted at full tint. The /CSn name is
-    // assigned up front so it can be written here, before the colourspace object
-    // exists — emitPrintPdf materialises only the ones this stream referenced.
     const cs = sep.spotResource(ink.spot)!;
-    return stroking ? `/${cs} CS 1 SCN\n` : `/${cs} cs 1 scn\n`;
+    return { op: '/' + cs + (stroke ? ' CS 1 SCN\n' : ' cs 1 scn\n'), black: false };
   }
-  return inkOp(ink.cmyk, stroking);
+  const [c, m, y, k] = ink.cmyk;
+  return { op: inkOp(ink.cmyk, stroke), black: c === 0 && m === 0 && y === 0 && k >= 0.99 };
+}
+
+// OP alone also changes non-stroking overprint. Select both as one state,
+// scoped by the caller's q/Q so the next shape starts with knockout.
+function paintOps(sep: Separator, fill?: Rgb | null, stroke?: Rgb | null): string {
+  const f = paint(sep, fill, false);
+  const s = paint(sep, stroke, true);
+  const state = s.black ? (f.black ? '/BothBlack gs ' : '/StrokeBlack gs ') : f.black ? '/FillBlack gs ' : '';
+  return state + f.op + s.op;
 }
 
 /** Paint an already-resolved ink, or its RGB stand-in outside CMYK mode. */
@@ -224,10 +226,8 @@ function pathOps(prim: Extract<VectorIr['prims'][number], { type: 'path' }>, fit
   const { s, ox, oy } = fit;
   const tx = (x: number): number => ox + x * s;
   const ty = (y: number): number => flip(oy + y * s);
-  let ops = '';
-  if (prim.fill) ops += colorOp(sep, prim.fill.r, prim.fill.g, prim.fill.b, false);
+  let ops = 'q\n' + paintOps(sep, prim.fill, prim.stroke);
   if (prim.stroke) {
-    ops += colorOp(sep, prim.stroke.r, prim.stroke.g, prim.stroke.b, true);
     ops += `${n(Math.max(prim.stroke.width * s, 0.1))} w\n`;
   }
   for (const sub of prim.subpaths) {
@@ -243,7 +243,7 @@ function pathOps(prim: Extract<VectorIr['prims'][number], { type: 'path' }>, fit
   else if (prim.fill) ops += `f${star}\n`;
   else if (prim.stroke) ops += 'S\n';
   else ops += 'n\n';
-  return ops;
+  return ops + 'Q\n';
 }
 
 function markOps(geo: PrintGeometry, flip: (y: number) => number, withLabels: boolean, sep: Separator): string {
@@ -253,7 +253,8 @@ function markOps(geo: PrintGeometry, flip: (y: number) => number, withLabels: bo
   // plates at full strength, so every separation carries them and the pressman
   // can align them. In RGB mode that's only expressible as black, which is the
   // stand-in this format has always used.
-  const regOp = markColorOp(sep, REGISTRATION, [0, 0, 0], true);
+  const regOp = sep.cmyk && sep.usedSpots.size
+    ? '/Register CS 1 SCN\n' : markColorOp(sep, REGISTRATION, [0, 0, 0], true);
   // Rules and provenance text stay K-only: a hairline that prints 4-colour is a
   // registration problem, not a feature.
   const kOp = markColorOp(sep, BLACK_ONLY, [0, 0, 0], true);
@@ -280,10 +281,10 @@ function markOps(geo: PrintGeometry, flip: (y: number) => number, withLabels: bo
     // RgbTriple here is 0–1 (cmykToRgbApprox for the ink cells), not 0–255.
     const [r, g, b] = cell.rgb;
     // In CMYK the bar becomes a real verification strip: the 'rgb' half of each
-    // pair shows what the naïve device conversion of the screen colour produces,
+    // pair shows what the chosen separation of the screen colour produces,
     // the 'cmyk' half the locked ink. Side by side on press, that's exactly the
     // comparison a printer wants to eyeball.
-    const ink: Cmyk4 = cell.ink === 'rgb' ? rgbToCmyk(r, g, b) : (cell.cmyk as Cmyk4);
+    const ink: Cmyk4 = cell.ink === 'rgb' ? sep.separate(r, g, b) : (cell.cmyk as Cmyk4);
     ops += markColorOp(sep, ink, [r, g, b], false);
     ops += `${n(cell.x)} ${n(flip(cell.y + cell.h))} ${n(cell.w)} ${n(cell.h)} re f\n`;
     ops += `${kOp}${sw} w ${n(cell.x)} ${n(flip(cell.y + cell.h))} ${n(cell.w)} ${n(cell.h)} re S\n`;
@@ -334,12 +335,23 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
   const { w: trimWpt, h: trimHpt } = trimSize(ir, opts);
   const bleedPt = bleedPoints(opts.bleed);
   const marks = opts.marks ?? {};
-  const geo = computePrintGeometry({ trimWpt, trimHpt, bleedPt, marks, palette: opts.palette ?? [] });
+  const mode = opts.color ?? 'rgb';
+  const press = opts.destProfile;
+  const profile = press ? pressProfile(press, mode === 'cmyk') : null;
+  const sep = new Separator(mode, opts.inkLocks, profile?.separate);
+  const palette = (opts.palette ?? []).map(cell => {
+    if (!sep.cmyk || !press) return cell;
+    const [r, g, b] = cell.rgb;
+    return { ...cell, cmyk: sep.resolve(r, g, b).cmyk };
+  });
+  // A colour bar alone must never create an unused plate.
+  sep.usedSpots.clear();
+  const geo = computePrintGeometry({ trimWpt, trimHpt, bleedPt, marks, palette });
   const pageW = geo.page.w;
   const pageH = geo.page.h;
   const flip = (y: number): number => pageH - y;
   const withLabels = Boolean(marks.provenance) && !opts.pdfx;
-  const sep = new Separator(opts.color ?? 'rgb', opts.inkLocks ?? []);
+
 
   const w = new PdfWriter();
   w.push('%PDF-1.6\n%\xE2\xE3\xCF\xD3\n');
@@ -359,7 +371,7 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
   // colourspace is /ICCBased rather than /DeviceRGB because PDF/X-4 forbids
   // device-dependent colour, and under a CMYK OutputIntent a /DeviceRGB image is
   // flatly illegal. /ICCBased is device-independent, so it's valid under either
-  // intent and the file stays conformant.
+  // intent. A profile alone does not certify the complete document.
   const images = ir.prims.filter((p): p is Extract<typeof p, { type: 'image' }> => p.type === 'image');
   const imageIds = new Map<number, number>(); // prim index → object id
   {
@@ -379,10 +391,25 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
     }
   }
 
+  const type = opts.liveText ? await (await import('./pdf-type.ts')).prepareType(ir, w) : null;
+
   // ── content stream ─────────────────────────────────────────────────────────
   let content = '';
   {
-    const fit = artFit(geo, ir);
+    const authored = Boolean(opts.boardIncludesBleed && bleedPt > 0);
+    const fit = artFit(geo, ir, authored);
+    const box = geo.boxes.bleed;
+    const area = [box.x, flip(box.y + box.h), box.w, box.h].map(n).join(' ');
+    content += `q ${area} re W n\n`;
+    if (bleedPt && !authored) {
+      const ink = backgroundInk(ir);
+      const exactFit = Math.abs(fit.s * ir.width - trimWpt) < 0.01 && Math.abs(fit.s * ir.height - trimHpt) < 0.01;
+      if (ink && exactFit) {
+        content += `q ${paintOps(sep, ink)}${area} re f Q\n`;
+      } else {
+        opts.warn?.('Bleed space added. For edge artwork, include bleed in the board and select that option.');
+      }
+    }
     let imgN = 0;
     for (const prim of ir.prims) {
       if (prim.type === 'path') {
@@ -394,11 +421,20 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
         const dh = prim.h * fit.s;
         content += `q ${n(dw)} 0 0 ${n(dh)} ${n(x)} ${n(flip(yTop + dh))} cm /Im${imgN} Do Q\n`;
         imgN++;
+      } else if (prim.type === 'text' && type) {
+        const angle = -(prim.rotation ?? 0) * Math.PI / 180;
+        const a = fit.s * Math.cos(angle), b = fit.s * Math.sin(angle);
+        const transform = [a, b, -b, a, fit.ox + fit.s * prim.x, flip(fit.oy + fit.s * prim.y)];
+        const run = type.commands.get(prim);
+        if (!run) throw new Error('Missing embedded text run.');
+        content += 'q ' + transform.map(n).join(' ') + ' cm\n' +
+          paintOps(sep, prim.fill) + run + 'Q\n';
       } else {
         throw new Error('PDF export needs outlined text.');
       }
     }
-    continueBrandPairs(geo, opts.palette ?? [], Boolean(marks.registration), pageW);
+    content += 'Q\n';
+    continueBrandPairs(geo, palette, Boolean(marks.registration), pageW);
     content += markOps(geo, flip, withLabels, sep);
   }
   const contentId = w.streamObj('/Filter /FlateDecode', await deflateBytes(latin1(content)));
@@ -410,7 +446,10 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
   // to the spot's process equivalent at tint 1. That's the standard "named ink
   // with a process alternate" construction — a RIP with the real ink prints the
   // plate, anything else falls back to the CMYK build.
-  let colorspaces = '';
+  let colorspaces = sep.cmyk ? '' : `/DefaultRGB [/ICCBased ${await srgbIcc()} 0 R] `;
+  if (sep.usedSpots.size && (geo.primitives.lines.length || geo.primitives.circles.length)) {
+    colorspaces += '/Register [/Separation /All /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 1 1 1] /N 1 >>] ';
+  }
   for (const spotName of sep.usedSpots) {
     const resourceName = sep.spotResource(spotName);
     const alt = sep.spotCmyk(spotName);
@@ -441,28 +480,30 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
         return id;
       })()
     : 0;
+  const fonts = (withLabels ? `/F1 ${fontId} 0 R ` : '') + (type?.fonts ?? '');
   const resourcesId = w.beginObj();
   w.push(
-    `<< /ProcSet [/PDF${images.length ? ' /ImageC' : ''}${withLabels ? ' /Text' : ''}]` +
+    `<< /ProcSet [/PDF${images.length ? ' /ImageC' : ''}${fonts ? ' /Text' : ''}]` +
       (xobjects ? ` /XObject << ${xobjects}>>` : '') +
+      (sep.cmyk ? ' /ExtGState << /FillBlack << /op true /OPM 1 >> /StrokeBlack << /OP true /op false /OPM 1 >> /BothBlack << /OP true /op true /OPM 1 >> >>' : '') +
       (colorspaces ? ` /ColorSpace << ${colorspaces}>>` : '') +
-      (withLabels ? ` /Font << /F1 ${fontId} 0 R >>` : '') +
+      (fonts ? ` /Font << ${fonts} >>` : '') +
       ' >>',
   );
   w.endObj();
 
   // ── OutputIntent ───────────────────────────────────────────────────────────
   //
-  // The intent tells a RIP what the numbers in this file mean. RGB embeds the
-  // engine's sRGB profile and is fully conformant. CMYK names the press
-  // condition, and embeds a destination profile only if the caller supplied one
-  // — press profiles can't ship with the plugin for licensing reasons.
-  const intent = pdfxOutputIntentSpec(sep.cmyk ? (opts.condition ?? DEFAULT_CONDITION) : 'srgb');
-  const destBytes = sep.cmyk ? (opts.destProfile ?? null) : intent.iccBytes;
+  // The uploaded press condition has its own identity. In the RGB workflow
+  // the board stays tagged sRGB and the printer's RIP does the separation.
+  const intent = press
+    ? pdfxOutputIntentSpec(DEFAULT_CONDITION, { identifier: 'Custom', registry: null, info: 'Supplied CMYK press profile', components: 4, iccBytes: press })
+    : pdfxOutputIntentSpec(sep.cmyk ? (opts.condition ?? DEFAULT_CONDITION) : 'srgb');
+  const destBytes = intent.iccBytes;
 
   let destRef = '';
   if (destBytes) {
-    const iccId = sep.cmyk
+    const iccId = press
       ? w.streamObj(`/N ${intent.components} /Filter /FlateDecode`, await deflateBytes(destBytes))
       : await srgbIcc(); // identical bytes to the image colourspace — share the object
     destRef = ` /DestOutputProfile ${iccId} 0 R`;
@@ -483,20 +524,16 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
 
   // ── metadata (XMP) ─────────────────────────────────────────────────────────
   //
-  // Honesty gate: PDF/X-4 requires an EMBEDDED destination profile. A CMYK export
-  // with only a registry name is "X-4 ready", not conformant — so the claim is
-  // dropped rather than faked, and the caller is told why. Every other X-4
-  // requirement is already met (all text is outlined, no device colour remains).
-  const claimPdfx = Boolean(opts.pdfx) && Boolean(destBytes);
+  // The built-in sRGB display profile describes the source, not a press.
+  const claimPdfx = Boolean(opts.pdfx && profile?.eligibility.ok);
   if (opts.pdfx && !claimPdfx) {
-    opts.warn?.(
-      'PDF/X-4 not claimed: a CMYK output intent needs an embedded destination profile. ' +
-        'Add your press ICC profile, or ask your printer which condition to use.',
-    );
+    opts.warn?.(profile && !profile.eligibility.ok
+      ? 'PDF/X-4 not claimed. ' + profile.eligibility.reason
+      : 'PDF/X-4 not claimed. Choose a CMYK output profile from your printer.');
   }
   const documentId = makeDocumentId();
   const nowIso = new Date().toISOString();
-  const xmp = buildPdfXXmp({
+  const packet = buildPdfXXmp({
     createDate: nowIso,
     title: opts.title,
     creatorTool: 'Lolly Export for Penpot',
@@ -505,7 +542,9 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
     instanceId: makeDocumentId(),
     ...(claimPdfx ? {} : { pdfxVersion: '' }),
   });
-  const metadataId = w.streamObj('/Type /Metadata /Subtype /XML', latin1(xmp));
+  // Older engines wrote an empty element for a withheld claim.
+  const xmp = packet.replace('<pdfxid:GTS_PDFXVersion></pdfxid:GTS_PDFXVersion>', '');
+  const metadataId = w.streamObj('/Type /Metadata /Subtype /XML', new TextEncoder().encode(xmp));
 
   // ── page tree, catalog, info ───────────────────────────────────────────────
   const box = (b: { x: number; y: number; w: number; h: number }): string =>
@@ -530,7 +569,7 @@ export async function emitPrintPdf(ir: VectorIr, opts: PrintPdfOpts = {}): Promi
   w.push(
     `<< /Title (${esc(opts.title ?? 'Penpot board')}) /Producer (Lolly engine) ` +
       `/Creator (Lolly Export for Penpot) /CreationDate (${pdfDate}) /ModDate (${pdfDate}) ` +
-      `/Trapped /False >>`,
+      (claimPdfx ? '/GTS_PDFXVersion (PDF/X-4) ' : '') + '/Trapped /False >>',
   );
   w.endObj();
 
